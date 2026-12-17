@@ -18,11 +18,11 @@
 	status = "okay";
 };
 
-&touchscreen {
-	firmware-name = "novatek/novatek_nt36523_k81_fw01.bin";
-	status = "okay";
-};
-
+/*
+ * Linux 6.18.32's elish common DTS has no touchscreen node/label.
+ * Do not add an unresolved reference here; enuma touchscreen support needs
+ * a separately audited driver and hardware-specific device-tree description.
+ */
 &pcie2 {
 	status = "okay";
 };
@@ -33,6 +33,12 @@
 	status = "okay";
 };
 
-&wifi_0 {
-	qcom,calibration-variant = "Xiaomi_Pad_5Pro_5G";
+/*
+ * The upstream common DTS attaches the Wi-Fi calibration variant directly
+ * to wifi@0 under &pcieport0; it does not define a wifi_0 label.
+ */
+&pcieport0 {
+	wifi@0 {
+		qcom,calibration-variant = "Xiaomi_Pad_5Pro_5G";
+	};
 };
