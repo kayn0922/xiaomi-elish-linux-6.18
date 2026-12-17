@@ -1,8 +1,16 @@
-# 小米平板 5 Pro Wi-Fi · elish
+# 小米平板 5 Pro Linux 6.18：elish / enuma
 
 [English](README.en.md) · [硬件与截图](docs/HARDWARE.md) · [构建与刷写](docs/BUILD.md) · [线刷说明](docs/RELEASE.md)
 
+> enuma（小米平板 5 Pro 5G / K81）处于实验性内核构建阶段；仅有 Linux 内核与设备树候选，不是可刷启动包。未经 enuma 真机验证，不要刷写或将其用于 elish。
+
 本项目将 Linux 6.18.32 和澎湃 OS 4（Android 17）适配到小米平板 5 Pro Wi-Fi。实测设备为 K81A、CSOT 面板和 FPC 侧边指纹。BOE 有独立镜像，尚未在真机验证。
+
+## enuma Linux 内核候选
+
+本分支新增 `TARGET=enuma` 专用构建方案和 GitHub Actions 工作流。触发方式：推送到 `enuma-linux-6.18` 分支，或在 GitHub Actions 页面手动运行 `Build enuma Linux 6.18 kernel`。成功后下载 `enuma-linux-6.18.32-unsigned-candidate` artifact。
+
+输出仅包含 Linux `Image`、`Image.gz`、enuma DTB、内核配置、模块归档和 SHA-256 清单。该候选使用公开上游 DTS 与 elish 共用配置作起点，不包含从 enuma 提取的专有固件，也未做真机启动验证；不能称为可刷包。完整用户态适配、设备固件、boot/vendor_boot/DTBO 打包和上机测试仍未完成。
 
 ## 当前状态
 

@@ -1,0 +1,44 @@
+name: Build enuma Linux 6.18 kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - enuma-linux-6.18
+    paths:
+      - '.github/workflows/build-enuma-kernel.yml'
+      - 'config/enuma-6.18.32-android.fragment'
+      - 'patches/enuma/**'
+      - 'scripts/build-enuma-kernel.sh'
+      - 'src/kernel/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dts'
+      - 'src/kernel/drivers/**'
+      - 'src/kernel/include/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-enuma:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ca-certificates cpio curl device-tree-compiler flex gcc-aarch64-linux-gnu libelf-dev libssl-dev lz4 make patch python3 rsync xz-utils zstd
+
+      - name: Build enuma kernel candidate
+        env:
+          JOBS: '4'
+        run: bash scripts/build-enuma-kernel.sh
+
+      - name: Upload unsigned kernel candidate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: enuma-linux-6.18.32-unsigned-candidate
+          path: dist/enuma/
+          if-no-files-found: error
+          retention-days: 14
