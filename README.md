@@ -1,4 +1,4 @@
-# 小米平板 5 Pro Wi-Fi · elish
+# 小米平板 5 Pro 5G · enuma
 
 [English](README.en.md) · [硬件与截图](docs/HARDWARE.md) · [构建与刷写](docs/BUILD.md) · [线刷说明](docs/RELEASE.md)
 
