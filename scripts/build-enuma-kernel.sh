@@ -53,7 +53,8 @@ printf '%s\n' "${KREL}" > "${ROOT_DIR}/dist/enuma/kernelrelease.txt"
 ABL_DTB="${ROOT_DIR}/dist/enuma/sm8250-xiaomi-enuma-abl.dtb"
 python3 "${ROOT_DIR}/scripts/patch-elish-dtb-for-abl.py" \
   --in  "${ROOT_DIR}/dist/enuma/sm8250-xiaomi-enuma.dtb" \
-  --out "${ABL_DTB}"
+  --out "${ABL_DTB}" \
+  --enuma
 
 # Fail the build if any ABL-handoff node was not produced.
 ABL_DTS="$(dtc -I dtb -O dts "${ABL_DTB}" 2>/dev/null)"

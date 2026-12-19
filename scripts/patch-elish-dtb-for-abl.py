@@ -72,7 +72,7 @@ MEM_OFFLINE_NODE = """
 """
 
 
-def patch_dtb(in_dtb: str, out_dtb: str) -> None:
+def patch_dtb(in_dtb: str, out_dtb: str, enuma: bool = False) -> None:
     dts = subprocess.check_output(
         ["dtc", "-I", "dtb", "-O", "dts", in_dtb], stderr=subprocess.DEVNULL
     ).decode("utf-8")
@@ -127,49 +127,54 @@ def patch_dtb(in_dtb: str, out_dtb: str) -> None:
         raise RuntimeError("未在 DTB 中成功将 usb@a600000 重命名为 dwc3@a600000")
     dts = dts.replace("/usb@a600000", "/dwc3@a600000")
 
-    # 2.7 为 QCA6390 蓝牙注入合法本地单播 BD_ADDR，避免 htnv20.bin 默认地址使 hci0 落入 HCI_UNCONFIGURED
-    if 'compatible = "qcom,qca6390-bt";' in dts and "local-bd-address" not in dts:
-        dts = dts.replace(
-            'compatible = "qcom,qca6390-bt";',
-            'compatible = "qcom,qca6390-bt";\n\t\t\t\tlocal-bd-address = [02 50 90 63 00 02];',
-            1,
-        )
+    # 2.7-2.10 are elish feature-specific fixes (BT address, reboot mode flag,
+    # antenna switch LDO, audio DAI check). enuma has different peripherals; do
+    # not inject elish hardware nodes into its DTB. These are unrelated to the
+    # ABL handoff this script exists to fix for early boot.
+    if not enuma:
+        # 2.7 为 QCA6390 蓝牙注入合法本地单播 BD_ADDR，避免 htnv20.bin 默认地址使 hci0 落入 HCI_UNCONFIGURED
+        if 'compatible = "qcom,qca6390-bt";' in dts and "local-bd-address" not in dts:
+            dts = dts.replace(
+                'compatible = "qcom,qca6390-bt";',
+                'compatible = "qcom,qca6390-bt";\n\t\t\t\tlocal-bd-address = [02 50 90 63 00 02];',
+                1,
+            )
 
-    # 2.8 为 PMIC pon@800 补齐 mode-normal = <0x00>，使普通 reboot 清除预置的防死机 mode-bootloader 标志直达系统
-    if "mode-bootloader = <0x02>;" in dts and "mode-normal =" not in dts:
-        dts = dts.replace(
-            "mode-bootloader = <0x02>;",
-            "mode-normal = <0x00>;\n\t\t\t\t\tmode-bootloader = <0x02>;",
-            1,
-        )
+        # 2.8 为 PMIC pon@800 补齐 mode-normal = <0x00>，使普通 reboot 清除预置的防死机 mode-bootloader 标志直达系统
+        if "mode-bootloader = <0x02>;" in dts and "mode-normal =" not in dts:
+            dts = dts.replace(
+                "mode-bootloader = <0x02>;",
+                "mode-normal = <0x00>;\n\t\t\t\t\tmode-bootloader = <0x02>;",
+                1,
+            )
 
-    # 2.9 补齐 pm8150_l16 (vreg_l16a_3p0, 3.024V-3.304V)：为 QCA6390 Wi-Fi/BT 外置天线分集射频开关 (asd) 供电
-    if "vreg_l16a_3p0" not in dts:
-        ldo16_block = (
-            "\t\t\t\tvreg_l16a_3p0: ldo16 {\n"
-            '\t\t\t\t\tregulator-name = "vreg_l16a_3p0";\n'
-            "\t\t\t\t\tregulator-min-microvolt = <0x2e2480>;\n"
-            "\t\t\t\t\tregulator-max-microvolt = <0x326a40>;\n"
-            "\t\t\t\t\tregulator-initial-mode = <0x03>;\n"
-            "\t\t\t\t\tregulator-always-on;\n"
-            "\t\t\t\t\tregulator-boot-on;\n"
-            "\t\t\t\t};\n\n"
-        )
-        dts, n_l16 = re.subn(
-            r"^(\t+(?:[A-Za-z0-9_]+:\s*)?ldo17 \{)",
-            ldo16_block + r"\1",
-            dts,
-            count=1,
-            flags=re.MULTILINE,
-        )
-        if n_l16 != 1:
-            raise RuntimeError("未在 DTB regulators-0 中找到 ldo17 锚点以注入 ldo16")
+        # 2.9 补齐 pm8150_l16 (vreg_l16a_3p0, 3.024V-3.304V)：为 QCA6390 Wi-Fi/BT 外置天线分集射频开关 (asd) 供电
+        if "vreg_l16a_3p0" not in dts:
+            ldo16_block = (
+                "\t\t\t\tvreg_l16a_3p0: ldo16 {\n"
+                '\t\t\t\t\tregulator-name = "vreg_l16a_3p0";\n'
+                "\t\t\t\t\tregulator-min-microvolt = <0x2e2480>;\n"
+                "\t\t\t\t\tregulator-max-microvolt = <0x326a40>;\n"
+                "\t\t\t\t\tregulator-initial-mode = <0x03>;\n"
+                "\t\t\t\t\tregulator-always-on;\n"
+                "\t\t\t\t\tregulator-boot-on;\n"
+                "\t\t\t\t};\n\n"
+            )
+            dts, n_l16 = re.subn(
+                r"^(\t+(?:[A-Za-z0-9_]+:\s*)?ldo17 \{)",
+                ldo16_block + r"\1",
+                dts,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            if n_l16 != 1:
+                raise RuntimeError("未在 DTB regulators-0 中找到 ldo17 锚点以注入 ldo16")
 
-    # 2.10 校验 qcom,q6asm-dais 包含 MultiMedia1/2 前端 DAI 子节点（缺省会导致 q6asm-dai 返回 -EINVAL 无声卡）
-    if 'compatible = "qcom,q6asm-dais";' in dts:
-        q6_chunk = dts.split('compatible = "qcom,q6asm-dais";', 1)[1].split("};", 3)[0]
-        if "dai@0" not in q6_chunk:
-            raise RuntimeError("DTB q6asmdai 缺少 dai@0 / dai@1 子节点，请检查 0006 音频补丁")
+        # 2.10 校验 qcom,q6asm-dais 包含 MultiMedia1/2 前端 DAI 子节点（缺省会导致 q6asm-dai 返回 -EINVAL 无声卡）
+        if 'compatible = "qcom,q6asm-dais";' in dts:
+            q6_chunk = dts.split('compatible = "qcom,q6asm-dais";', 1)[1].split("};", 3)[0]
+            if "dai@0" not in q6_chunk:
+                raise RuntimeError("DTB q6asmdai 缺少 dai@0 / dai@1 子节点，请检查 0006 音频补丁")
 
     # 3. 补齐 3 段 V816 固件 reserved-memory（插在 ramoops@b0000000 之前）
     if "ramoops@b0000000 {" not in dts:
@@ -224,8 +229,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="适配 elish 6.18.32 DTB 到高通 V816 ABL")
     parser.add_argument("--in", dest="in_dtb", required=True)
     parser.add_argument("--out", dest="out_dtb", required=True)
+    parser.add_argument("--enuma", action="store_true",
+                        help="skip elish-only feature fixes (BT addr, reboot flag, antenna LDO, audio DAI); keep ABL handoff fixes")
     args = parser.parse_args()
-    patch_dtb(args.in_dtb, args.out_dtb)
+    patch_dtb(args.in_dtb, args.out_dtb, enuma=args.enuma)
     return 0
 
 
