@@ -14,6 +14,12 @@ CONFIG_ARM64_VA_BITS_39=y
 CONFIG_ARM64_VA_BITS_48=n
 CONFIG_ARM64_VA_BITS_52=n
 
+# Deterministic early boot for enuma diagnosis.
+# KASLR is a known suspect for random boot failures; disable it so the
+# failure address is reproducible and dmesg/pstore payloads stay comparable.
+CONFIG_RANDOMIZE_BASE=n
+CONFIG_RANDOMIZE_MODULE_REGION_FULL=n
+
 # Qualcomm secure services
 CONFIG_QCOM_TZMEM_MODE_GENERIC=y
 CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE=n
