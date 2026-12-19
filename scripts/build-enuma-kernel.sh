@@ -46,6 +46,24 @@ cp "${OUT}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dtb" "${ROOT_DIR}/dist/e
 cp "${OUT}/.config" "${ROOT_DIR}/dist/enuma/config-${KREL}"
 printf '%s\n' "${KREL}" > "${ROOT_DIR}/dist/enuma/kernelrelease.txt"
 
+# Adapt the freshly built DTB for the Xiaomi V816 Qualcomm ABL. Upstream DTBs
+# use node names/paths the stock ABL cannot fix up and omit firmware-reserved
+# regions; without this the kernel can hang before console/USB comes up.
+# Emit as a SEPARATE artifact so the raw upstream DTB stays available for diff.
+ABL_DTB="${ROOT_DIR}/dist/enuma/sm8250-xiaomi-enuma-abl.dtb"
+python3 "${ROOT_DIR}/scripts/patch-elish-dtb-for-abl.py" \
+  --in  "${ROOT_DIR}/dist/enuma/sm8250-xiaomi-enuma.dtb" \
+  --out "${ABL_DTB}"
+
+# Fail the build if any ABL-handoff node was not produced.
+ABL_DTS="$(dtc -I dtb -O dts "${ABL_DTB}" 2>/dev/null)"
+for token in "memory {" "firmware {" "mem-offline {" "chosen: chosen {" \
+             "__symbols__ {" "res_xbl_uefi_log_region@" "dfps_data_region@" \
+             "disp_rdump_region@" "ramoops@b0000000"; do
+  grep -qF "${token}" <<<"${ABL_DTS}" || { echo "ABL DTB check failed: missing ${token}" >&2; exit 1; }
+done
+echo "ABL-adapted DTB verified: ${ABL_DTB}"
+
 mkdir -p "${WORK}/modules"
 make -C "${SRC}" O="${OUT}" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" INSTALL_MOD_PATH="${WORK}/modules" INSTALL_MOD_STRIP=1 modules_install
 tar -C "${WORK}/modules" -czf "${ROOT_DIR}/dist/enuma/modules-${KREL}.tar.gz" lib/modules
