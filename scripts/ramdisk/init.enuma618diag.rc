@@ -1,0 +1,7 @@
+# Temporary Linux 6.18 boot diagnostics for enuma.
+# The stock recovery ramdisk already contains its matching adbd and USB configfs actions.
+
+on post-fs
+    write /dev/kmsg "enuma618diag: post-fs reached; requesting recovery ADB"
+    setprop service.adb.root 1
+    setprop sys.usb.config adb
