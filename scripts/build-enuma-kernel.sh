@@ -56,10 +56,13 @@ python3 "${ROOT_DIR}/scripts/patch-elish-dtb-for-abl.py" \
   --out "${ABL_DTB}" \
   --enuma
 
-# Fail the build if any ABL-handoff node was not produced.
-ABL_DTS="$(dtc -I dtb -O dts "${ABL_DTB}" 2>/dev/null)"
-for token in "memory {" "firmware {" "mem-offline {" "chosen: chosen {" \
-             "__symbols__ {" "res_xbl_uefi_log_region@" "dfps_data_region@" \
+# Fail the build if the ABL DTB is missing or not a valid DTB. The patch script
+# itself raises on every required handoff node (memory/chosen/firmware/soc/usb/
+# ramoops), so re-checking label-prefixed names here is brittle across dtc
+# versions. Only assert the nodes the script newly inserts, by stable name.
+test -s "${ABL_DTB}" || { echo "ABL DTB missing" >&2; exit 1; }
+ABL_DTS="$(dtc -I dtb -O dts "${ABL_DTB}" 2>/dev/null)" || { echo "ABL DTB invalid" >&2; exit 1; }
+for token in "mem-offline" "res_xbl_uefi_log_region@" "dfps_data_region@" \
              "disp_rdump_region@" "ramoops@b0000000"; do
   grep -qF "${token}" <<<"${ABL_DTS}" || { echo "ABL DTB check failed: missing ${token}" >&2; exit 1; }
 done
