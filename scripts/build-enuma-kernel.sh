@@ -25,6 +25,13 @@ cd "${SRC}"
 install -D "${ROOT_DIR}/src/kernel/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dts" \
   "${SRC}/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dts"
 
+# Mirror pstore console into the pmsg zone so 6.18 printk output survives a
+# reboot back to the 4.19 stock kernel (which clobbers the console zone but
+# not the pmsg zone). Scoped to CONFIG_PSTORE_CONSOLE+PMSG and guarded by
+# cxt->mprz; no effect when no pmsg zone exists.
+python3 "${ROOT_DIR}/scripts/patch-ram-console-mirror.py" \
+  --src "${SRC}/fs/pstore/ram.c"
+
 # This source overlay includes elish-specific drivers and DTS fragments; never
 # merge it into an enuma kernel until the hardware-specific pieces are audited.
 # Build enuma using the in-tree 6.18 drivers and the enuma board DTS only.

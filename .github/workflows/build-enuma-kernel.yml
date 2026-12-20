@@ -11,6 +11,7 @@ on:
       - 'patches/enuma/**'
       - 'scripts/build-enuma-kernel.sh'
       - 'scripts/patch-elish-dtb-for-abl.py'
+      - 'scripts/patch-ram-console-mirror.py'
       - 'src/kernel/arch/arm64/boot/dts/qcom/sm8250-xiaomi-enuma.dts'
       - 'src/kernel/drivers/**'
       - 'src/kernel/include/**'
