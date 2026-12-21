@@ -1,0 +1,33 @@
+name: Build original elish Linux 6.18 kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-elish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ca-certificates cpio curl device-tree-compiler flex gcc-aarch64-linux-gnu libelf-dev libssl-dev lz4 make patch python3 rsync xz-utils zstd
+
+      - name: Build elish kernel and DTBs
+        env:
+          JOBS: '4'
+        run: bash scripts/build-elish-kernel-cloud.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: elish-linux-6.18.32-unsigned
+          path: dist/elish/
+          if-no-files-found: error
+          retention-days: 14
