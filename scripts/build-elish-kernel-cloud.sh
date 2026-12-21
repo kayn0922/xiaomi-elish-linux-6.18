@@ -43,6 +43,10 @@ done
 # Full elish source overlay: drivers, configs and board DTS.
 cp -a "${ROOT_DIR}/src/kernel/." ./
 
+# Mirror pstore console records into pmsg so failures survive a reboot to 4.19.
+python3 "${ROOT_DIR}/scripts/patch-ram-console-mirror.py" \
+  --src "${SRC}/fs/pstore/ram.c"
+
 make O="${OUT}" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" defconfig
 "${SRC}/scripts/kconfig/merge_config.sh" -m -O "${OUT}" "${OUT}/.config" \
   "${ROOT_DIR}/config/elish-6.18.32-android.fragment"
