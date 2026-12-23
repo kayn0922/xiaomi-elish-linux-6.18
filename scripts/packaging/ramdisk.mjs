@@ -4,11 +4,18 @@ import {createHash} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {basename, join} from "node:path";
 
+export const kernelDir = process.env.ELISH_DIST_DIR || "dist";
+const qteeDir = process.env.ELISH_QTEE_DIR || "build/qtee";
 export const components = new Map([
+    ["elish618_allocator", "build/graphics/elish618_allocator"],
     ["elish618_composer3", "build/graphics/elish618_composer3"],
+    ["elish618_bluetooth", "build/graphics/elish618_bluetooth"],
+    ["elish618_thermal", "build/graphics/elish618_thermal"],
+    ["elish618_wait_wifi", "build/graphics/elish618_wait_wifi"],
     ["elish618_gatekeeper", "build/graphics/elish618_gatekeeper"],
     ["elish618_touch_settings.jar", "build/graphics/elish618_touch_settings.jar"],
-    ...["adb", "adb_guardian", "early", "props", "bt_audio", "common", "otg"].map(name => {
+    ["elish618_wifi_only.xml", "scripts/ramdisk/elish618_wifi_only.xml"],
+    ...["adb", "adb_guardian", "watchdog", "early", "props", "bt_audio", "common", "otg", "office_index", "mediadrm"].map(name => {
         const file = `elish618_${name}.sh`;
         return [file, join("scripts/ramdisk", file)];
     }),
@@ -17,10 +24,10 @@ export const components = new Map([
 ]);
 for (const name of ["ashmem_linux", "elish_dual_fg", "qcomtee", "nt36523_ts", "v4l2-mem2mem", "venus-core",
                     "venus-dec", "venus-enc", "videobuf2-dma-contig"]) {
-    components.set(name + ".ko", "dist/" + name + ".ko");
+    components.set(name + ".ko", join(kernelDir, name + ".ko"));
 }
 
-// K81A 使用原机 FPC 和硬件认证链，不能在升级时切回软件凭据。
+// 兼容已有构建参数：ELISH_FPC 开启的是原厂认证链，不选择实际传感器。
 export const useFpc = process.env.ELISH_FPC === "1";
 export const useMiTee = process.env.ELISH_MIFACE === "1";
 // 两种服务互斥。普通版本保留独立触控桥，TEE 试验不加载软件比对。
@@ -31,10 +38,12 @@ export const softwareFace = new Map([
         .map(file => [file, join("build/face", file)]),
 ]);
 const faceDigests = new Map();
-export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar"];
+export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar", "elish618_thermal", "elish618_wait_wifi"];
 if (useFpc) {
+    components.set("elish618_fingerprint.sh", "scripts/ramdisk/elish618_fingerprint.sh");
+    extraFiles.push("elish618_fingerprint.sh");
     for (const file of ["elish_fpc.ko", "elish_qseecom.ko", "libion.so"]) {
-        components.set(file, "build/qtee/" + file);
+        components.set(file, join(qteeDir, file));
         extraFiles.push(file);
     }
 }
@@ -46,7 +55,7 @@ if (!useMiTee) {
     }
 } else {
     // 试验仅引入厂商用户态和 TA，不打包其他机型的内核模块和虚拟机固件。
-    assert(useFpc, "人脸试验必须保留现用 FPC 和原厂凭据服务");
+    assert(useFpc, "人脸试验必须保留原厂指纹和凭据服务");
     components.set("elish_qseecom.ko", "build/miface/elish_qseecom.ko");
     const root = "build/miface/verified";
     // 只打包审核过的原厂组件，不能让目录里额外的 so 覆盖本机 VNDK 库。
@@ -64,7 +73,7 @@ if (!useMiTee) {
         components.set("miface__" + file, join("scripts/ramdisk", file));
     extraFiles.push(...Array.from(components.keys()).filter(name => name.startsWith("miface__")));
 }
-extraFiles.push("elish618_common.sh", "elish618_otg.sh");
+extraFiles.push("elish618_common.sh", "elish618_otg.sh", "elish618_office_index.sh", "elish618_wifi_only.xml", "elish618_mediadrm.sh");
 
 // 从当前停用清单生成服务覆盖，避免旧模板继续屏蔽已经恢复的原厂服务。
 export function updateInit(old) {
@@ -88,6 +97,25 @@ export function updateInit(old) {
     const faceFile = useMiTee ? "init.elish618.miface.rc" : "init.elish618.face2d.rc";
     const faceRc = "\n" + readFileSync(join("scripts/ramdisk", faceFile), "utf8");
     return Buffer.from(header + "\n" + baseRc + "\n" + fpRc + faceRc + (tail < 0 ? "" : old.slice(tail)));
+}
+
+export function updateVendorManifest(manifest) {
+    // 单独保留原厂 HIDL 片段，不替换厂商温控守护进程或内核调速器；
+    // 同时声明 ITouchFeature AIDL V1 桩，避免 HyperOS 4 蓝牙 HID 连接时死等该服务。
+    assert(manifest.includes("</manifest>") && !manifest.includes("android.hardware.thermal"));
+    const tfBlock = manifest.includes("vendor.xiaomi.hw.touchfeature") ? "" : `    <hal format="aidl">
+        <name>vendor.xiaomi.hw.touchfeature</name>
+        <version>1</version>
+        <fqname>ITouchFeature/default</fqname>
+    </hal>
+`;
+    const updated = manifest.replace("</manifest>", `    <hal format="aidl">
+        <name>android.hardware.thermal</name>
+        <version>1</version>
+        <fqname>IThermal/default</fqname>
+    </hal>
+${tfBlock}</manifest>`);
+    return useFpc ? restoreBiometricHals(updated) : Buffer.from(updated);
 }
 
 // 原厂 manifest_fpc.xml 里的小米扩展仅为注释。实际声明位于主清单，

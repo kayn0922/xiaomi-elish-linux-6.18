@@ -65,6 +65,31 @@ fi
 # 注意：early-init 下 umask=0077，必须显式 chmod 0755 否则非 root 进程 (uid=1000) 无法遍历目录
 umask 022
 mkdir -p /dev/elish618_ov
+# K81A 的启动、返回、滑动和拖动仍请求 4.19 的 sched_boost。只替换已核对的原厂表。
+# 拖动与惯性滑动是不同提示；拖动原本没有超时，增加上限避免应用异常退出后保持提示。
+perf_config=/vendor/etc/perf/perfboostsconfig.xml
+perf_overlay=/dev/elish618_ov/perfboostsconfig.xml
+if [ ! -e /proc/sys/kernel/sched_boost ] &&
+   [ "$(sha256sum "$perf_config" | cut -d' ' -f1)" = abe9dab1f421553dda6e95db07b377127aacdcc4664f017065a36e07aa0d95a6 ]; then
+  if sed -E '/Id="0x0000108[12]" Type="1" Enable="true" .*Target="kona"/,/\/>/s/0x40C00000, 0x1,/0x40CAC000, 30,/g;
+              /Id="0x0000108[07]" Type="[124]" Enable="true" .*Target="kona" Fps=/,/\/>/ {
+                s/Timeout="0"/Timeout="1500"/
+                s/0x40C00000, (0x)?2,/0x40CAC000, 30,/g
+              }' \
+       "$perf_config" > "$perf_overlay" &&
+     [ "$(grep -c '0x40CAC000, 30,' "$perf_overlay")" = 18 ] &&
+     chcon u:object_r:vendor_configs_file:s0 "$perf_overlay" &&
+     mount -o bind "$perf_overlay" "$perf_config"; then
+    logk "using scoped top-app uclamp hints for launch, resume and scrolling"
+  else
+    logk "perf hint overlay unavailable, retaining vendor configuration"
+  fi
+fi
+if /system/bin/sh /debug_ramdisk/elish618_mediadrm.sh 2>/dev/kmsg; then
+  logk "MediaDrm: using declared factories and stock HIDL fallback"
+else
+  logk "MediaDrm: version or mount mismatch; retaining system libraries"
+fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/elish618_ov 2>/dev/kmsg || true
 mkdir -p /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
 chmod 0755 /dev/elish618_ov /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
@@ -120,17 +145,19 @@ if [ -f "$bt_policy" ] && [ -f /vendor/lib64/hw/audio.bluetooth.default.so ]; th
   fi
 fi
 
-# 原厂 vold 匹配 4.19 的 *.ssusb 设备路径。保留其它挂载项，替换 USB 磁盘路径。
+# 只允许电脑端显式清空安装初始化 userdata 和 metadata，避免第二阶段自动格式化。
+# 同一份临时 fstab 也要保留主线 USB 磁盘路径，不改写 vendor 分区。
 usb_fstab=/vendor/etc/fstab.qcom
 usb_fstab_override=/dev/elish618_ov/fstab.qcom
-if [ -f "$usb_fstab" ] && grep -q '^/devices/platform/soc/.*[[:space:]]/storage/usbotg[[:space:]]' "$usb_fstab"; then
-  if sed -E '/^[^#].*[[:space:]]\/storage\/usbotg[[:space:]]/s|^[^[:space:]]+|/devices/platform/soc/a6f8800.usb/a600000.dwc3/xhci-hcd.*.auto*|' \
+if [ -f "$usb_fstab" ]; then
+  if sed -E -e '/^\/dev\/[^[:space:]]+[[:space:]]+\/(data|metadata)[[:space:]]/s/,formattable(,|$)/\1/' \
+      -e '/^\/devices\/platform\/soc\/.*[[:space:]]\/storage\/usbotg[[:space:]]/s|^[^[:space:]]+|/devices/platform/soc/a6f8800.usb/a600000.dwc3/xhci-hcd.*.auto*|' \
       "$usb_fstab" > "$usb_fstab_override" && chmod 0644 "$usb_fstab_override" &&
       chcon u:object_r:vendor_configs_file:s0 "$usb_fstab_override" &&
       mount -o bind "$usb_fstab_override" "$usb_fstab" 2>/dev/kmsg; then
-    logk "registered the mainline USB host path for vold"
+    logk "registered non-formatting userdata, metadata and mainline OTG fstab"
   else
-    logk "failed to install the mainline OTG fstab path"
+    logk "failed to install userdata and OTG fstab override"
   fi
 fi
 
@@ -140,7 +167,7 @@ chmod 0644 /dev/elish618_ov/empty_vintf.xml
 echo '<permissions/>' > /dev/elish618_ov/empty_perms.xml
 chmod 0644 /dev/elish618_ov/empty_perms.xml
 
-# 只有包含 FPC 驱动的镜像才声明指纹功能，避免无 HAL 时框架反复查询。
+# 只有包含 FPC / Goodix 共用平台模块的镜像才声明指纹功能。
 if [ ! -f /debug_ramdisk/elish_fpc.ko ]; then
   for pf in \
     /vendor/etc/permissions/android.hardware.fingerprint.xml \
@@ -302,10 +329,13 @@ if [ -x /debug_ramdisk/elish618_gpumem_bpf ] && [ -f /system_ext/lib64/liboemnet
   fi
 fi
 
-# 提前抬高 kswapd 空闲页水位（64MB 基线 + 3% 异步回收窗口），根除 49MB 三缓冲 Gralloc 分配落入 3s 同步直接回收导致的返回卡顿
+# 提前抬高 kswapd 空闲页水位（64MB 基线 + 3% 异步回收窗口），关闭 zram 多页预读并保护 1s 活跃工作集，
+# 根除 49MB 三缓冲 Gralloc 分配落入同步直接回收与切换时的工作集 refault 抖动。
 echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
 echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
 echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
 # 正常开机时避免早期 USB 控制器自动挂起。
 if [ "$boot_mode" != charger ]; then
   for udev in /sys/bus/platform/devices/*a600000*/power/control /sys/class/udc/*/device/power/control; do

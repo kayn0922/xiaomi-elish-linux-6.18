@@ -1,0 +1,51 @@
+Subject: [PATCH] ASoC: wcd-mbhc: serialize Type-C jack detection edges
+
+Type-C 插拔使用同一个 work_struct。上一次拔出还没运行就重新插入，
+schedule_work 会合并通知，而机械检测方向仍是拔出。切换方向之前先
+完成上一次边沿处理，不等完整的 ADC 校正周期。机械插孔中断路径不变。
+
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -598,4 +598,6 @@
+ 		return -EINVAL;
+ 
++	/* 先完成上一个插入边沿，避免旧任务把本次拔出方向再次翻转。 */
++	flush_work(&mbhc->mbhc_plug_detect_work);
+ 	if (mbhc->mbhc_cb->clk_setup)
+ 		mbhc->mbhc_cb->clk_setup(mbhc->component, false);
+@@ -615,6 +617,9 @@
+ 		return -EINVAL;
+ 
++	/* 快速重插必须先上报旧配件移除，随后明确选择插入方向。 */
++	flush_work(&mbhc->mbhc_plug_detect_work);
+ 	if (mbhc->mbhc_cb->clk_setup)
+ 		mbhc->mbhc_cb->clk_setup(mbhc->component, true);
++	wcd_mbhc_write_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE, 1);
+ 	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 1);
+ 
+@@ -1615,16 +1620,19 @@
+ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ {
++	/* 先停止机械事件，再在锁外取消检测；校正任务仍会操作电气检测 IRQ。 */
++	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
++	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
++	mutex_lock(&mbhc->lock);
++	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
++	mutex_unlock(&mbhc->lock);
++
+ 	free_irq(mbhc->intr_ids->hph_right_ocp, mbhc);
+ 	free_irq(mbhc->intr_ids->hph_left_ocp, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_hs_rem_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_hs_ins_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_btn_release_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_btn_press_intr, mbhc);
+-	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
+-
+-	mutex_lock(&mbhc->lock);
+-	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
+-	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
+-	mutex_unlock(&mbhc->lock);
++	/* 最后一个按键中断也可能已安排长按上报。 */
++	wcd_cancel_btn_work(mbhc);
+ 
+ 	kfree(mbhc);

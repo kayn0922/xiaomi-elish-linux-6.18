@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * elish 的旧版 QSEECom FPC 接口。用户接口取自小米 elish-r-oss
+ * elish 的旧版 QSEECom 指纹接口。用户接口取自小米 elish-r-oss
  * 52a2f180865f8368828985d6384130acd093fa93 的 include/uapi/linux/qseecom.h
- * 及 drivers/misc/qseecom.c。只接受原厂签名的 fpcenu 和 cardapp，不传递用户提供的物理地址。
+ * 及 drivers/misc/qseecom.c。只接受原厂 fpcenu、gfenu 和 cardapp，不传递用户提供的物理地址。
  */
 #include <linux/dma-buf.h>
 #include <linux/elf.h>
@@ -84,6 +84,7 @@ struct vendor_app {
 };
 
 static struct vendor_app fpc = { ELISH_FPC, "fpcenu", ELFCLASS64, 7464 };
+static struct vendor_app goodix = { ELISH_GOODIX, "gfenu", ELFCLASS32, 7260 };
 static struct vendor_app card = { ELISH_CARD, "cardapp", ELFCLASS32, 7260 };
 /* piano 的 libmiface 传给原机 IGPAppConnector 的完整人脸应用名。 */
 static const char face_uuid[] = "a3ba6512-6e0e-4065-93165e4a7d04ca08";
@@ -99,7 +100,7 @@ struct elish_client {
 	u32 resident_id;
 };
 
-/* FPC 按 HAL 会话加载，设备身份应用由模块持有，进程只引用各自的会话。 */
+/* 指纹按 HAL 会话加载，设备身份应用由模块持有，进程只引用各自的会话。 */
 static DEFINE_MUTEX(app_lock);
 static struct qcom_tzmem_pool *pool;
 static u32 fingerprint_sid, gatekeeper_sid, keymaster_sid, tee_sid, mtd_sid, connector_sid;
@@ -190,6 +191,15 @@ static int drop_app(struct elish_client *client)
 	return ret;
 }
 
+static struct vendor_app *fingerprint_target(const char *name)
+{
+	if (!strncmp(name, fpc.name, 64))
+		return &fpc;
+	if (!strncmp(name, goodix.name, 64))
+		return &goodix;
+	return NULL;
+}
+
 static int load_app(struct elish_client *client, void __user *user)
 {
 	struct qseecom_load_img_req req;
@@ -200,6 +210,8 @@ static int load_app(struct elish_client *client, void __user *user)
 
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
+	if (client->sid == fingerprint_sid && !app)
+		app = fingerprint_target(req.app_name);
 	if (!app || strncmp(req.app_name, app->name, sizeof(req.app_name)) ||
 	    req.app_arch != app->arch || req.mdt_len != app->mdt_len)
 		return -EOPNOTSUPP;
@@ -226,6 +238,7 @@ static int load_app(struct elish_client *client, void __user *user)
 	dma_buf_end_cpu_access(buf, DMA_FROM_DEVICE);
 	if (!ret) {
 		req.app_id = app->id;
+		client->app = app;
 		client->holds_app = true;
 		app->clients++;
 		if (copy_to_user(user, &req, sizeof(req))) {
@@ -260,39 +273,63 @@ static int set_buffer(struct elish_client *client, void __user *user)
 	return 0;
 }
 
-/* 原厂 fpc_tac_transfer 固定用 64 字节请求、64 字节响应和一个
- * DMA-BUF。只从请求中取长度，地址由内核填写，绝不返回给用户进程。
+/* V816 的 fpc_tac_transfer 与 gf_ca_invoke_command 各只用一个 DMA-BUF。
+ * 两者的描述符位置不同，安全端均使用 32 位地址。只复制 HAL 写入的
+ * 非地址字段，地址由内核填写，不把原始请求或物理地址回传给进程。
  */
-struct fpc_message {
-	u32 length;
+struct goodix_request {
 	u32 address;
-	u8 reserved[56];
-	u8 response[64];
+	u32 reserved;
+	u32 sequence;
+	u32 group;
+	u64 timestamp;
+	u32 log_level;
+	u32 padding;
+	u32 command;
+	u32 length;
 };
 
-static int fpc_transfer(struct elish_client *client, void __user *user)
+static_assert(offsetof(struct goodix_request, length) == 36);
+
+static int fingerprint_transfer(struct elish_client *client, void __user *user)
 {
 	struct qseecom_send_modfd_cmd_req req;
-	struct fpc_message *msg __free(qcom_tzmem) = NULL;
+	struct goodix_request header = {};
+	u8 *msg __free(qcom_tzmem) = NULL;
 	void *payload __free(qcom_tzmem) = NULL;
 	struct dma_buf *buf;
 	struct iosys_map map;
 	phys_addr_t addr;
-	u32 len;
+	bool is_goodix = client->app == &goodix;
+	size_t request_size = is_goodix ? 128 : 64;
+	size_t address_offset = is_goodix ? 0 : sizeof(u32);
+	size_t message_size = request_size + 64;
+	size_t len;
+	u32 fpc_len = 0;
 	int ret;
 
 	if (!client->holds_app || !client->shared)
 		return -ENODEV;
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
-	if (client->len < sizeof(*msg) || req.request != client->base ||
-	    req.response != client->base + offsetof(struct fpc_message, response) ||
-	    req.request_len != 64 || req.response_len != 64 ||
-	    req.buffers[0].offset != offsetof(struct fpc_message, address) ||
+	if (client->len < message_size || req.request != client->base ||
+	    req.response != client->base + request_size ||
+	    req.request_len != request_size || req.response_len != 64 ||
+	    req.buffers[0].offset != address_offset ||
 	    req.buffers[1].fd > 0 || req.buffers[2].fd > 0 || req.buffers[3].fd > 0)
 		return -EOPNOTSUPP;
-	if (get_user(len, (u32 __user *)req.request))
-		return -EFAULT;
+	if (is_goodix) {
+		if (copy_from_user(&header, req.request, sizeof(header)))
+			return -EFAULT;
+		header.reserved = 0;
+		header.padding = 0;
+		/* 原厂 CA 在数据后预留 32 字节，按 64 字节对齐，不能只映射明文长度。 */
+		len = ALIGN((size_t)header.length + 32, 64);
+	} else {
+		if (get_user(fpc_len, (u32 __user *)req.request))
+			return -EFAULT;
+		len = fpc_len;
+	}
 	buf = dma_buf_get(req.buffers[0].fd);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
@@ -300,7 +337,7 @@ static int fpc_transfer(struct elish_client *client, void __user *user)
 		ret = -EINVAL;
 		goto put;
 	}
-	msg = qcom_tzmem_alloc(pool, sizeof(*msg), GFP_KERNEL);
+	msg = qcom_tzmem_alloc(pool, message_size, GFP_KERNEL);
 	payload = qcom_tzmem_alloc(pool, len, GFP_KERNEL);
 	if (!msg || !payload) {
 		ret = -ENOMEM;
@@ -317,13 +354,18 @@ static int fpc_transfer(struct elish_client *client, void __user *user)
 		goto put;
 	ret = dma_buf_vmap_unlocked(buf, &map);
 	if (!ret) {
-		memset(msg, 0, sizeof(*msg));
-		msg->length = len;
-		msg->address = lower_32_bits(addr);
+		memset(msg, 0, message_size);
+		if (is_goodix) {
+			header.address = lower_32_bits(addr);
+			memcpy(msg, &header, sizeof(header));
+		} else {
+			((u32 *)msg)[0] = fpc_len;
+			((u32 *)msg)[1] = lower_32_bits(addr);
+		}
 		iosys_map_memcpy_from(payload, &map, 0, len);
 		dma_wmb();
-		ret = qcom_scm_qseecom_app_send(fpc.id, msg, req.request_len,
-						msg->response, req.response_len);
+		ret = qcom_scm_qseecom_app_send(client->app->id, msg, request_size,
+						msg + request_size, req.response_len);
 		dma_rmb();
 		if (!ret)
 			iosys_map_memcpy_to(&map, 0, payload, len);
@@ -331,9 +373,9 @@ static int fpc_transfer(struct elish_client *client, void __user *user)
 		memzero_explicit(payload, len);
 	}
 	dma_buf_end_cpu_access(buf, DMA_BIDIRECTIONAL);
-	if (!ret && copy_to_user(req.response, msg->response, req.response_len))
+	if (!ret && copy_to_user(req.response, msg + request_size, req.response_len))
 		ret = -EFAULT;
-	memzero_explicit(msg, sizeof(*msg));
+	memzero_explicit(msg, message_size);
 put:
 	dma_buf_put(buf);
 	return ret;
@@ -355,7 +397,7 @@ static int resident_transfer(struct elish_client *client, void __user *user)
 
 	if (client->app == &card && client->holds_app)
 		id = card.id;
-	if (!id || (client->sid == fingerprint_sid && !fpc.clients))
+	if (!id || (client->sid == fingerprint_sid && !fpc.clients && !goodix.clients))
 		return -EACCES;
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
@@ -393,7 +435,7 @@ static long elish_qseecom_ioctl(struct file *file, unsigned int cmd,
 {
 	struct elish_client *client = file->private_data;
 	struct qseecom_qseos_app_load_query req;
-	struct vendor_app *app = client->app;
+	struct vendor_app *app;
 	void __user *user = (void __user *)arg;
 	u32 sid = caller_sid();
 	int ret;
@@ -417,7 +459,7 @@ static long elish_qseecom_ioctl(struct file *file, unsigned int cmd,
 	if (cmd == QSEECOM_IOCTL_LOAD_APP_REQ)
 		return load_app(client, user);
 	if (cmd == QSEECOM_IOCTL_SEND_MODFD_CMD_REQ)
-		return fpc_transfer(client, user);
+		return fingerprint_transfer(client, user);
 	if (cmd == QSEECOM_IOCTL_SEND_CMD_REQ)
 		return resident_transfer(client, user);
 	if (cmd == QSEECOM_IOCTL_SET_MEM_PARAM_REQ)
@@ -431,15 +473,18 @@ static long elish_qseecom_ioctl(struct file *file, unsigned int cmd,
 	if (copy_from_user(&req, user, sizeof(req)))
 		return -EFAULT;
 	req.app_name[sizeof(req.app_name) - 1] = 0;
+	if (client->resident_id || client->holds_app)
+		return -EBUSY;
+	/* 同一个原厂 HAL 探测两家硬件，按本次查询绑定，不根据进程名猜供应商。 */
+	if (sid == fingerprint_sid)
+		client->app = fingerprint_target(req.app_name);
+	app = client->app;
 	if (sid == connector_sid) {
 		if (strcmp(req.app_name, face_uuid))
 			return -EACCES;
 	} else if ((!app || strcmp(req.app_name, app->name)) &&
 		   (sid == mtd_sid || strcmp(req.app_name, "keymaster64")))
 		return -EACCES;
-	if (client->resident_id || client->holds_app)
-		return -EBUSY;
-
 	if (app && app->id && !strcmp(req.app_name, app->name)) {
 		req.app_id = app->id;
 		req.app_arch = app->arch;
@@ -486,9 +531,7 @@ static int elish_open(struct inode *inode, struct file *file)
 			return -ENOMEM;
 		}
 	}
-	if (sid == fingerprint_sid)
-		client->app = &fpc;
-	else if (sid == mtd_sid)
+	if (sid == mtd_sid)
 		client->app = &card;
 	file->private_data = client;
 	return 0;
@@ -580,5 +623,5 @@ static void __exit elish_qseecom_exit(void)
 module_init(elish_qseecom_init);
 module_exit(elish_qseecom_exit);
 MODULE_IMPORT_NS("DMA_BUF");
-MODULE_DESCRIPTION("Xiaomi elish QSEECom FPC client");
+MODULE_DESCRIPTION("Xiaomi elish QSEECom FPC and Goodix client");
 MODULE_LICENSE("GPL");

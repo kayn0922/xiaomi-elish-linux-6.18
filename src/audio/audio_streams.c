@@ -41,8 +41,8 @@ int out_standby(audio_stream_t *s) {
     elish_audio_device_t *adev = out->dev;
     pthread_mutex_lock(&out->lock);
     if (!out->standby) {
-        out->standby = true;
         pthread_mutex_lock(&adev->out_pcm_lock);
+        out->standby = true;
         if (adev->active_out_streams > 0) {
             adev->active_out_streams--;
         }
@@ -66,6 +66,18 @@ audio_devices_t out_get_device(const audio_stream_t *s) {
     return ((const elish_stream_out_t *)s)->devices;
 }
 
+// 调用方持有 out_pcm_lock。混音器可能已断开旧通路，失败后不能继续向未知路由送帧。
+int apply_output_route_locked(elish_audio_device_t *adev, bool headphone) {
+    adev->headphone = headphone;
+    int status = configure_playback_route(headphone, adev->mode);
+    if (status && adev->shared_out_fd >= 0) {
+        ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_DROP, 0);
+        close(adev->shared_out_fd);
+        adev->shared_out_fd = -1;
+    }
+    return status;
+}
+
 int out_set_device(audio_stream_t *s, audio_devices_t device) {
     if (device & AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_MASK) return -ENODEV;
     elish_stream_out_t *out = (elish_stream_out_t *)s;
@@ -74,11 +86,12 @@ int out_set_device(audio_stream_t *s, audio_devices_t device) {
     pthread_mutex_lock(&adev->out_pcm_lock);
     bool headphone = (device & AUDIO_DEVICE_OUT_WIRED_MASK) != 0;
     int status = 0;
-    if (adev->shared_out_fd >= 0 && headphone != adev->headphone) {
-        status = configure_playback_route(headphone, adev->mode);
-        if (!status) adev->headphone = headphone;
-    }
-    if (!status) out->devices = device;
+    if (adev->shared_out_fd >= 0 && headphone != adev->headphone)
+        status = apply_output_route_locked(adev, headphone);
+    else if (adev->active_out_streams > 0)
+        adev->headphone = headphone;
+    // 保存框架最新请求，耳机插入失败时不能自动回退外放。
+    out->devices = device;
     pthread_mutex_unlock(&adev->out_pcm_lock);
     pthread_mutex_unlock(&out->lock);
     return status;
@@ -198,8 +211,10 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
     elish_audio_device_t *adev = out->dev;
     pthread_mutex_lock(&out->lock);
     if (out->standby) {
-        out->standby = false;
         pthread_mutex_lock(&adev->out_pcm_lock);
+        out->standby = false;
+        // 只有首条流选择初始设备。故障重开共享 PCM 时沿用最近一次全局路由请求。
+        if (!adev->active_out_streams) adev->headphone = (out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0;
         adev->active_out_streams++;
         pthread_mutex_unlock(&adev->out_pcm_lock);
     }
@@ -213,8 +228,8 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
     int status = 0;
     pthread_mutex_lock(&adev->out_pcm_lock);
     if (adev->shared_out_fd < 0) {
-        adev->headphone = (out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0;
-        status = configure_playback_route(adev->headphone, adev->mode);
+        out->session_start_frames = out->rendered_frames;
+        status = apply_output_route_locked(adev, adev->headphone);
         if (!status) {
             adev->shared_out_fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false);
             if (adev->shared_out_fd < 0) status = -EIO;
@@ -228,6 +243,8 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
         struct snd_xferi xfer = { .buf = out->conv_buf, .frames = chunk };
         if (ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) < 0)
             status = -errno;
+        else if (xfer.result < 0)
+            status = (int)xfer.result;
         else if (xfer.result == 0)
             status = -EIO;
         else
@@ -238,8 +255,8 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
         close(adev->shared_out_fd);
         adev->shared_out_fd = -1;
     }
-    pthread_mutex_unlock(&adev->out_pcm_lock);
     out->rendered_frames += written;
+    pthread_mutex_unlock(&adev->out_pcm_lock);
     pthread_mutex_unlock(&out->lock);
     return written ? (ssize_t)(written * fsz) : status;
 }
@@ -247,7 +264,9 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
 int out_get_render_position(const audio_stream_out_t *s, uint32_t *dsp_frames) {
     if (!dsp_frames) return -EINVAL;
     const elish_stream_out_t *out = (const elish_stream_out_t *)s;
+    pthread_mutex_lock(&out->dev->out_pcm_lock);
     *dsp_frames = (uint32_t)(out->rendered_frames & 0xffffffffULL);
+    pthread_mutex_unlock(&out->dev->out_pcm_lock);
     return 0;
 }
 
@@ -260,9 +279,24 @@ int out_get_presentation_position(const audio_stream_out_t *s,
                                  uint64_t *frames, struct timespec *timestamp) {
     if (!frames || !timestamp) return -EINVAL;
     const elish_stream_out_t *out = (const elish_stream_out_t *)s;
-    *frames = out->rendered_frames;
-    clock_gettime(CLOCK_MONOTONIC, timestamp);
-    return 0;
+    elish_audio_device_t *adev = out->dev;
+    struct snd_pcm_status status = {0};
+    int result = -ENODATA;
+
+    // 同一次快照读取待播量和单调时间。预填静音尚未耗尽时，不能回退到上次播放的位置。
+    pthread_mutex_lock(&adev->out_pcm_lock);
+    if (adev->shared_out_fd >= 0 && adev->active_out_streams == 1 && !out->standby) {
+        if (ioctl(adev->shared_out_fd, SNDRV_PCM_IOCTL_STATUS, &status) < 0) {
+            result = -errno;
+        } else if (status.state == SNDRV_PCM_STATE_RUNNING && status.delay >= 0 &&
+                   (uint64_t)status.delay <= out->rendered_frames - out->session_start_frames) {
+            *frames = out->rendered_frames - status.delay;
+            *timestamp = status.tstamp;
+            result = 0;
+        }
+    }
+    pthread_mutex_unlock(&adev->out_pcm_lock);
+    return result;
 }
 
 /* ---- Input Stream 方法 ---- */

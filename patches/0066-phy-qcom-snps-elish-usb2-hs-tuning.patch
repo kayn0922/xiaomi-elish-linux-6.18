@@ -1,0 +1,53 @@
+Subject: [PATCH] phy: qcom-snps-femto-v2: restore stock xiaomi,elish USB2 HS-PHY eye tuning
+
+对照机 Windows 11 实测 A/B 证实：相同标准 mtp,adb (0x2717:0xff48) 描述符在 full-speed (12 Mbps)
+1 秒内即完成 CONFIGURED 并与 Windows/10.0.26200 MTPClassDriver 握手成功，而在 high-speed (480 Mbps)
+下频繁卡在 default/addressed 并导致 MTP 复制文件 1 秒内 Operation Canceled (errno=125)。
+原因在于主线 elish 设备树未下发原厂 DTBO (stock-dtbo-5640715.dts fragment@142) 对 Type-C
+usb2_phy0 (0x088e3000) 的 HS 眼图校准序列 <0x67 0x6c 0x28 0x70 0x73 0x74>（+21.56% HS disconnect、
++11.10% TX amplitude、预加重与低输出阻抗），未能补偿 FSA4480 开关及走线损耗。
+本补丁在 qcom_snps_hsphy_read_override_param_seq() 中仅对 xiaomi,elish 的 0x088e3000 PHY 恢复该原厂序列。
+
+--- a/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
++++ b/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
+@@ -543,11 +543,38 @@
+ 	struct qcom_snps_hsphy *hsphy;
+ 	const struct override_param_map *cfg = of_device_get_match_data(dev);
+ 
++	hsphy = dev_get_drvdata(dev);
++	if (of_machine_is_compatible("xiaomi,elish")) {
++		struct resource *res = platform_get_resource(to_platform_device(dev),
++							     IORESOURCE_MEM, 0);
++
++		if (res && res->start == 0x088e3000) {
++			/*
++			 * 对齐原厂 elish DTBO (stock-dtbo-5640715.dts fragment@142)：
++			 * qcom,param-override-seq = <0x67 0x6c 0x28 0x70 0x73 0x74>。
++			 * 补偿 FSA4480 开关与平板走线的 480 Mbps 眼图损耗，修复 Windows xHCI
++			 * 下高速枚举失败与 MTP 传文件 Operation Canceled。
++			 */
++			static const struct { u8 off, val; } elish_seq[] = {
++				{ USB2_PHY_USB_PHY_HS_PHY_OVERRIDE_X0, 0x67 },
++				{ USB2_PHY_USB_PHY_HS_PHY_OVERRIDE_X1, 0x28 },
++				{ USB2_PHY_USB_PHY_HS_PHY_OVERRIDE_X2, 0x73 },
++			};
++
++			for (i = 0; i < ARRAY_SIZE(elish_seq); i++) {
++				hsphy->update_seq_cfg[i].need_update = true;
++				hsphy->update_seq_cfg[i].offset = elish_seq[i].off;
++				hsphy->update_seq_cfg[i].mask = PARAM_OVRD_MASK;
++				hsphy->update_seq_cfg[i].value = elish_seq[i].val;
++			}
++			dev_info(dev, "elish USB2 HS-PHY tuning applied (0x6c=0x67 0x70=0x28 0x74=0x73)\n");
++			return;
++		}
++	}
++
+ 	if (!cfg)
+ 		return;
+ 
+-	hsphy = dev_get_drvdata(dev);
+-
+ 	for (i = 0; cfg[i].prop_name != NULL; i++) {
+ 		ret = of_property_read_s32(node, cfg[i].prop_name, &val);
+ 		if (ret)

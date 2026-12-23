@@ -1,0 +1,167 @@
+Subject: [PATCH] power: elish: report verified <=11V PPS APDO capability at high SoC without enabling charge pumps
+
+对齐小米原厂在满电/高电量（vbat > 4.38 V）插入原装 67W 充电头时的快充图标表现，同时严守电池安全红线：
+1. 在 tcpm.c 解析对端 Source_Capabilities 的 PDO_TYPE_APDO (PPS) 时，只读统计适配 elish
+   2:1 电荷泵的 <=11V 档位最大功率（例如原装 67W 充电头的 3.6-11V 6.1A = 67W，排除 20V
+   笔记本档位），在 tcpm_reset_port() 拔线复位时清零，并通过 tcpm_get_verified_apdo_max_watt()
+   仅在 port->attached && port->mi_verified 为真时导出。
+2. 在 elish_chargepump_mon.c 的 elish_query_qc_info() 中，当电量处于高电压涓流区或温控区
+   未开启电荷泵（!pps_active）但已通过小米认证并真实收到 <=11V APDO 能力时，只读上报该
+   APDO 功率与 quick_charge_type=4（67W Max）；全程不切入 PPS 合同、不启动双电荷泵，
+   低于 4.38 V 时仍按原逻辑自动切入真实 PPS 双电荷泵直充。
+
+--- a/include/linux/usb/tcpm.h
++++ b/include/linux/usb/tcpm.h
+@@ -191,5 +191,7 @@
+ void tcpm_port_clean(struct tcpm_port *port);
+ bool tcpm_port_is_toggling(struct tcpm_port *port);
+ void tcpm_port_error_recovery(struct tcpm_port *port);
++struct power_supply;
++int tcpm_get_verified_apdo_max_watt(struct power_supply *psy);
+ 
+ #endif /* __LINUX_USB_TCPM_H */
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -603,6 +603,7 @@
+ 	u32 mi_digest[4];
+ 	bool mi_verified;
+ 	bool mi_verify_process;
++	unsigned int mi_apdo_max_w;
+ 	struct delayed_work mi_get_src_cap_work;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *dentry;
+@@ -4093,6 +4094,7 @@
+ 	unsigned int i, j, max_src_mv = 0, min_src_mv = 0, max_mw = 0,
+ 		     max_mv = 0, src_mw = 0, src_ma = 0, max_snk_mv = 0,
+ 		     min_snk_mv = 0;
++	unsigned int apdo_max_w = 0;
+ 	int ret = -EINVAL;
+ 
+ 	port->pps_data.supported = false;
+@@ -4119,6 +4121,20 @@
+ 			break;
+ 		case PDO_TYPE_APDO:
+ 			if (pdo_apdo_type(pdo) == APDO_TYPE_PPS) {
++				unsigned int apdo_mv = pdo_pps_apdo_max_voltage(pdo);
++				unsigned int apdo_ma = pdo_pps_apdo_max_current(pdo);
++
++				/*
++				 * 仅统计 elish 2:1 电荷泵实际支持的 <=11V PPS 档位
++				 * （例如原装 67W 的 3.6-11V 6.1A = 67W），排除 20V 笔记本档位。
++				 */
++				if (apdo_mv <= 11000) {
++					unsigned int w = (apdo_mv * apdo_ma) / 1000000U;
++
++					if (w > apdo_max_w)
++						apdo_max_w = w;
++				}
++				WRITE_ONCE(port->mi_apdo_max_w, apdo_max_w);
+ 				port->pps_data.supported = true;
+ 				port->usb_type =
+ 					POWER_SUPPLY_USB_TYPE_PD_PPS;
+@@ -4180,6 +4196,7 @@
+ 			}
+ 		}
+ 	}
++	WRITE_ONCE(port->mi_apdo_max_w, apdo_max_w);
+ 
+ 	return ret;
+ }
+@@ -4643,8 +4660,9 @@
+ 	port->mi_adapter_id = 0;
+ 	port->mi_uvdm_state = 0; /* USBPD_UVDM_DISCONNECT */
+ 	port->mi_ta_version = 0;
+-	port->mi_verified = false;
++	WRITE_ONCE(port->mi_verified, false);
+ 	port->mi_verify_process = false;
++	WRITE_ONCE(port->mi_apdo_max_w, 0);
+ 	tcpm_set_partner_usb_comm_capable(port, false);
+ 
+ 	/*
+@@ -8093,7 +8111,7 @@
+ 
+ 	if (kstrtoint(buf, 10, &val) < 0)
+ 		return -EINVAL;
+-	port->mi_verified = !!val;
++	WRITE_ONCE(port->mi_verified, !!val);
+ 	dev_info(port->dev, "Xiaomi Mi-PD batterysecret set usbpd_verifed=%d\n", val);
+ 	if (port->mi_verified)
+ 		mod_delayed_work(system_wq, &port->mi_get_src_cap_work,
+@@ -8357,6 +8375,20 @@
+ }
+ EXPORT_SYMBOL_GPL(tcpm_unregister_port);
+ 
++int tcpm_get_verified_apdo_max_watt(struct power_supply *psy)
++{
++	struct tcpm_port *port;
++
++	if (!psy || !psy->desc || !psy->desc->name ||
++	    strncmp(psy->desc->name, "tcpm-source-psy-", 16))
++		return 0;
++	port = power_supply_get_drvdata(psy);
++	if (!port || !READ_ONCE(port->attached) || !READ_ONCE(port->mi_verified))
++		return 0;
++	return READ_ONCE(port->mi_apdo_max_w);
++}
++EXPORT_SYMBOL_GPL(tcpm_get_verified_apdo_max_watt);
++
+ MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
+ MODULE_DESCRIPTION("USB Type-C Port Manager");
+ MODULE_LICENSE("GPL");
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -24,6 +24,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
++#include <linux/usb/tcpm.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+@@ -798,7 +799,7 @@
+ 	struct power_supply *tcpm;
+ 	union power_supply_propval val;
+ 	int vmax_uv = 0, imax_ua = 0, vnow_uv = 0;
+-	int max_w = 0;
++	int max_w = 0, verified_apdo_w = 0;
+ 	bool authenticated = false, pps_active = false;
+ 
+ 	memset(info, 0, sizeof(*info));
+@@ -827,6 +828,8 @@
+ 		imax_ua = val.intval;
+ 	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val))
+ 		vnow_uv = val.intval;
++	if (authenticated)
++		verified_apdo_w = tcpm_get_verified_apdo_max_watt(tcpm);
+ 	power_supply_put(tcpm);
+ 
+ 	if (!info->online)
+@@ -844,12 +847,24 @@
+ 		return;
+ 	}
+ 	info->real_type = "USB_PD";
+-	info->power_w = max_w;
+-	info->apdo_w = pps_active ? max_w : 0;
++	if (pps_active) {
++		info->power_w = max_w;
++		info->apdo_w = max_w;
++	} else if (authenticated && verified_apdo_w > max_w) {
++		/*
++		 * 满电/高电压涓流或温控区间不切换 PD 合同、不开启电荷泵，
++		 * 仅只读上报已通过小米认证并真实收到的 <=11V PPS APDO 能力以对齐原厂图标。
++		 */
++		info->power_w = verified_apdo_w;
++		info->apdo_w = verified_apdo_w;
++	} else {
++		info->power_w = max_w;
++		info->apdo_w = 0;
++	}
+ 	info->pd_verifed = authenticated;
+-	info->fastchg_mode = max_w >= 18;
++	info->fastchg_mode = info->power_w >= 18;
+ 	if (info->fastchg_mode)
+-		info->quick_charge_type = max_w >= 50 ? 4 : (max_w >= 27 ? 2 : 1);
++		info->quick_charge_type = info->power_w >= 50 ? 4 : (info->power_w >= 27 ? 2 : 1);
+ }
+ 
+ static ssize_t quick_charge_type_show(const struct class *cls,

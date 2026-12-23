@@ -1,0 +1,79 @@
+Subject: [PATCH] power: elish: report quick-charge transitions on the USB supply
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -311,3 +311,7 @@
+-	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) < 0 ||
+-	    online.intval == 0) {
++	/* 读取失败要停止直充，但不是用户拔线，不能触发下一轮插入动画。 */
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) < 0) {
++		elish_cp_stop_pps(cp, tcpm, "TCPM status unavailable");
++		goto out_put;
++	}
++	if (!online.intval) {
+ 		cp->pps_probed = false;
+@@ -595,2 +599,3 @@
+ struct elish_qc_info {
++	bool online_valid;
+ 	int online;
+@@ -627,2 +632,3 @@
+ 	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &val)) {
++		info->online_valid = true;
+ 		info->online = !!val.intval;
+@@ -877,8 +883,10 @@
+-		union power_supply_propval on = { .intval = 0 };
+-
+-		if (tcpm) {
+-			power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &on);
+-			power_supply_put(tcpm);
+-		}
+-		val->intval = on.intval ? 1 : 0;
++		int ret;
++
++		if (!tcpm)
++			return -ENODEV;
++		ret = power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, val);
++		power_supply_put(tcpm);
++		if (ret)
++			return ret;
++		val->intval = !!val->intval;
+ 		return 0;
+@@ -897,22 +905,20 @@
+-	char *envp[5];
++	char *envp[] = { qc_buf, "POWER_SUPPLY_SOC_DECIMAL=0",
++			 "POWER_SUPPLY_SOC_DECIMAL_RATE=10", NULL };
+ 
+-	if (!cp || !cp->psy)
++	if (!cp || !cp->usb_psy)
+ 		return;
+ 
+ 	elish_query_qc_info(&info);
+-	if (info.quick_charge_type == cp->last_qc_type &&
+-	    info.online == cp->last_qc_online)
++	if (!info.online_valid ||
++	    (info.quick_charge_type == cp->last_qc_type &&
++	     info.online == cp->last_qc_online))
+ 		return;
+ 
+-	cp->last_qc_type = info.quick_charge_type;
+-	cp->last_qc_online = info.online;
+-
++	/* 电源核心会填充 NAME 和 ONLINE。泵没开启不代表 USB 断开。 */
+ 	snprintf(qc_buf, sizeof(qc_buf), "POWER_SUPPLY_QUICK_CHARGE_TYPE=%d",
+ 		 info.quick_charge_type);
+-	envp[0] = "POWER_SUPPLY_NAME=usb";
+-	envp[1] = qc_buf;
+-	envp[2] = "POWER_SUPPLY_SOC_DECIMAL=0";
+-	envp[3] = "POWER_SUPPLY_SOC_DECIMAL_RATE=10";
+-	envp[4] = NULL;
++	if (kobject_uevent_env(&cp->usb_psy->dev.kobj, KOBJ_CHANGE, envp))
++		return;
+ 
+-	kobject_uevent_env(&cp->psy->dev.kobj, KOBJ_CHANGE, envp);
++	cp->last_qc_type = info.quick_charge_type;
++	cp->last_qc_online = info.online;
+@@ -930,2 +936,4 @@
+ 	elish_query_qc_info(&info);
++	if (!info.online_valid)
++		return;
+ 	if (!info.online) {

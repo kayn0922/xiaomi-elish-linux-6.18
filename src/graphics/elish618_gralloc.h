@@ -7,7 +7,7 @@
 /*
  * Linux 6.18.32 主线图形栈共享 buffer handle 布局：
  * - numFds = 1: data[0] 为 /dev/dma_heap/system 分配的 dma-buf fd
- * - 兼容 Mesa Turnip u_gralloc_fallback.c（读取 data[0] 并按线性布局导入）
+ * - elish 版 Turnip 直接读取 data[] 的 FourCC、各平面行距和偏移
  * - 兼容 AIMapper V5 (mapper.elish618.so) 与 AIDL IAllocator V2 (elish618_allocator)
  */
 
@@ -95,7 +95,7 @@ static inline uint64_t e6_u64_from_pair(int lo, int hi) {
 /*
  * 计算各格式的对齐步长与总大小：
  * - RGB 系列按 64 像素对齐且行字节对齐到 256 字节，保证 Adreno 650 纹理与 DPU 扫描输出对齐
- * - YUV 4:2:0 (NV12 / NV21 / YV12) 按偶数宽高与 64 字节行步长对齐
+ * - YUV 4:2:0 按偶数高度分配，Turnip 要求每个线性平面的行距都是 64 字节的倍数
  */
 typedef struct elish618_layout {
     int32_t  resolved_format;
@@ -187,9 +187,10 @@ static inline int elish618_calc_layout(uint32_t width, uint32_t height,
         uint32_t ah = e6_align_up(height, 2);
         out->fourcc = E6_DRM_FORMAT_YVU420;
         out->bpp = 1;
-        out->stride_px = e6_align_up(width, 64);
+        /* Android YV12 的色度行距由亮度行距减半得到，不能单独给色度平面补齐。 */
+        out->stride_px = e6_align_up(width, 128);
         out->stride_bytes = out->stride_px;
-        out->uv_stride = e6_align_up(out->stride_bytes / 2, 16);
+        out->uv_stride = out->stride_bytes / 2;
         out->uv_offset = out->stride_bytes * ah;
         out->v_offset  = out->uv_offset + out->uv_stride * (ah / 2);
         uint64_t plane_total = (uint64_t)out->v_offset + (uint64_t)out->uv_stride * (ah / 2);

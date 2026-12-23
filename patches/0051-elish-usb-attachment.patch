@@ -1,0 +1,106 @@
+Subject: [PATCH] usb: elish: use Type-C attachment for the android0 disconnect fallback
+
+协议硬复位可能暂时清除 vbus_charge，并不表示 USB 数据线已拔出。
+只在本机 TCPM 端口确认脱离时补发断开事件，避免在设备恢复早期
+由无关电源通知触发跨总线读取。保留 UDC 自身的断开和复位路径。
+
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -15,4 +15,5 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/proc_fs.h>
+@@ -4546,5 +4547,5 @@
+ 	port->partner = NULL;
+ 
+-	port->attached = true;
++	WRITE_ONCE(port->attached, true);
+ 	port->send_discover = true;
+ 	port->send_discover_prime = false;
+@@ -4619,5 +4620,5 @@
+ 	tcpm_unregister_altmodes(port);
+ 	tcpm_typec_disconnect(port);
+-	port->attached = false;
++	WRITE_ONCE(port->attached, false);
+ 	port->pd_capable = false;
+ 	port->pps_data.supported = false;
+@@ -4706,5 +4707,5 @@
+ 	port->partner = NULL;
+ 
+-	port->attached = true;
++	WRITE_ONCE(port->attached, true);
+ 	port->send_discover = true;
+ 	port->send_discover_prime = false;
+@@ -4746,5 +4747,5 @@
+ 	tcpm_typec_connect(port);
+ 
+-	port->attached = true;
++	WRITE_ONCE(port->attached, true);
+ 
+ 	return 0;
+@@ -7645,4 +7646,6 @@
+ 	POWER_SUPPLY_PROP_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
++	/* 仅 elish 注册末项；其他设备继续使用原有属性集合。 */
++	POWER_SUPPLY_PROP_PRESENT,
+ };
+ 
+@@ -7743,4 +7746,8 @@
+ 		val->intval = port->usb_type;
+ 		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		/* 连接状态不随 SNK_HARD_RESET_SINK_OFF 暂停取电而清零。 */
++		val->intval = READ_ONCE(port->attached);
++		break;
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 		ret = tcpm_psy_get_online(port, val);
+@@ -7865,4 +7872,6 @@
+ 	port->psy_desc.properties = tcpm_psy_props;
+ 	port->psy_desc.num_properties = ARRAY_SIZE(tcpm_psy_props);
++	if (!of_machine_is_compatible("xiaomi,elish"))
++		port->psy_desc.num_properties--;
+ 	port->psy_desc.get_property = tcpm_psy_get_prop;
+ 	port->psy_desc.set_property = tcpm_psy_set_prop;
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -2109,4 +2109,6 @@
+  */
++#include <linux/of.h>
+ #include <linux/power_supply.h>
++static bool android_usb_elish;
+ static struct class *android_usb_class;
+ static struct device *android_usb_dev;
+@@ -2152,9 +2154,22 @@
+ {
+ 	struct power_supply *psy = data;
++	int state = atomic_read(&android_usb_state);
+ 
+ 	(void)nb;
+-	if (event == PSY_EVENT_PROP_CHANGED &&
+-	    atomic_read(&android_usb_state) != 0 &&
+-	    psy && psy->desc && psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++	if (event != PSY_EVENT_PROP_CHANGED || !state || !psy || !psy->desc)
++		return NOTIFY_OK;
++	if (android_usb_elish) {
++		union power_supply_propval present;
++
++		/* 只读本机端口的缓存，不让任意电源事件访问尚未恢复的 I2C。 */
++		if (psy->desc->type != POWER_SUPPLY_TYPE_USB ||
++		    strcmp(psy->desc->name, "tcpm-source-psy-c440000.spmi:pmic@2:typec@1500"))
++			return NOTIFY_OK;
++		if (!power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_PRESENT, &present) &&
++		    !present.intval && atomic_cmpxchg(&android_usb_state, state, 0) == state)
++			schedule_work(&android_usb_uevent_work);
++		return NOTIFY_OK;
++	}
++	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+ 		schedule_work(&android_usb_psy_work);
+ 	return NOTIFY_OK;
+@@ -2246,4 +2261,5 @@
+ 		android_usb_class = NULL;
+ 	}
++	android_usb_elish = of_machine_is_compatible("xiaomi,elish");
+ 	if (!power_supply_reg_notifier(&android_usb_psy_nb))
+ 		android_usb_psy_nb_reg = true;

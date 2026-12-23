@@ -1,0 +1,75 @@
+Subject: [PATCH] power: elish: use full REG_13 and SC8551 ADC scale
+
+Reference: MiCode/Xiaomi_Kernel_OpenSource 52a2f180865f8368828985d6384130acd093fa93
+drivers/power/supply/ti/bq25970_reg.h and bq2597x_charger.c
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -38,4 +38,5 @@
+-#define BQ2597X_PART_ID_MASK		0x0f
+-#define BQ2597X_PART_ID_BQ25970		0x00
+-#define BQ2597X_PART_ID_SC8551		0x01
+-#define BQ2597X_PART_ID_SC8551A		0x03
++/* 低四位无法区分 0x10 与 0x00，未知设备不得按已知型号写寄存器。 */
++#define BQ2597X_PART_ID_BQ25970		0x10
++#define BQ2597X_PART_ID_SC8551		0x00
++#define BQ2597X_PART_ID_SC8551A		0x51
++#define BQ2597X_REG_ADC_DISABLE		0x15
+@@ -131,1 +132,15 @@
++static bool elish_is_sc8551(const struct elish_cp_mon *cp)
++{
++	return cp->chip_id == BQ2597X_PART_ID_SC8551 ||
++	       cp->chip_id == BQ2597X_PART_ID_SC8551A;
++}
++
++static int elish_ibus_ua(const struct elish_cp_mon *cp, s16 raw)
++{
++	/* SC8551 每格 1.5625 mA，先换算到 µA，避免浮点和逐格截断。 */
++	if (elish_is_sc8551(cp))
++		return raw * 3125 / 2;
++	return raw * 1000;
++}
++
+ static int elish_cp_read_be16(struct i2c_client *client, u8 reg, s16 *out)
+@@ -178,5 +193,9 @@
+-	/* 开启 ADC 实时采样 VBUS/IBUS/VBAT/TDIE */
++	/* 使能 VBUS 和结温测量，不更改硬件温度保护或其阈值。 */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_DISABLE, BIT(7) | BIT(0), 0);
++	if (ret < 0)
++		return ret;
++	/* 连续采样，IBUS_ADC_DIS 必须为零。 */
+ 	return bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_CTRL,
+-				   BQ2597X_ADC_EN_MASK, BQ2597X_ADC_EN_MASK);
++				   BQ2597X_ADC_EN_MASK | BIT(6) | BIT(0), BQ2597X_ADC_EN_MASK);
+ }
+ 
+@@ -463,1 +482,2 @@
+-	total_ibus = max_t(int, ibus_m, 0) + max_t(int, ibus_s, 0);
++	total_ibus = (max(elish_ibus_ua(cp, ibus_m), 0) +
++		      max(elish_ibus_ua(g_bq_slave, ibus_s), 0)) / 1000;
+@@ -527,7 +547,7 @@
+ 		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_VBUS_ADC1, &raw16);
+ 		if (ret < 0)
+ 			return ret;
+-		val->intval = (int)raw16 * 1000;
++		val->intval = raw16 * (elish_is_sc8551(cp) ? 3750 : 1000);
+ 		return 0;
+ 
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+@@ -538,7 +558,7 @@
+ 		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &raw16);
+ 		if (ret < 0)
+ 			return ret;
+-		val->intval = (int)raw16 * 1000;
++		val->intval = elish_ibus_ua(cp, raw16);
+ 		return 0;
+ 
+ 	case POWER_SUPPLY_PROP_TEMP:
+@@ -955,2 +975,0 @@
+-		dev_info(&client->dev, "charge pump REG_13=0x%02x\n", id);
+-		id &= BQ2597X_PART_ID_MASK;
+@@ -973,1 +991,3 @@
+-	else if (id == BQ2597X_PART_ID_SC8551 || id == BQ2597X_PART_ID_SC8551A)
++	else if (id == BQ2597X_PART_ID_SC8551A)
++		cp->model_name = "SC8551A";
++	else if (id == BQ2597X_PART_ID_SC8551)

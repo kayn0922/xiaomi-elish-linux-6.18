@@ -2,10 +2,23 @@
 /dts-v1/;
 /plugin/;
 
-/* K81A 原厂 fragment 130、131、133。只增补 L4C，不重新绑定
- * 已在给其他设备供电的 PM8150L，也不动 Goodix 的 L10A。
+/* 原厂 fragment 130–133：两厂共用 GPIO 125/23，但各接独立电源。
+ * 不改变现有 PMIC 的消费者，不在同一个 regulator 上变压试探。
  */
 &apps_rsc {
+	regulators-goodix {
+		compatible = "qcom,pm8150-rpmh-regulators";
+		qcom,pmic-id = "a";
+		vdd-l2-l10-supply = <&vreg_bob>;
+
+		elish_fp_l10a: ldo10 {
+			regulator-name = "vreg_l10a_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <3>;
+		};
+	};
+
 	regulators-fpc {
 		compatible = "qcom,pm8150l-rpmh-regulators";
 		qcom,pmic-id = "c";
@@ -16,6 +29,7 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <3>;
+			regulator-allow-set-load;
 		};
 	};
 };
@@ -46,6 +60,8 @@
 		reset-gpios = <&tlmm 125 1>;
 		irq-gpios = <&tlmm 23 0>;
 		fp_vdd_vreg-supply = <&elish_fp_l4c>;
+		goodix-supply = <&elish_fp_l10a>;
+		panel = <&display_panel>;
 		wakeup-source;
 	};
 };

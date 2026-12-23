@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * K81A 侧边 FPC 的电源、复位和中断。与原厂 fpc1540 的属性约定一致，
+ * K81A 侧边指纹共用的电源、复位和中断。保留原厂 fpc1540 的属性约定，
  * 传感器数据留给安全端处理，普通内核不接管指纹 SPI。
  */
 #include <linux/delay.h>
@@ -11,33 +11,42 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regulator/consumer.h>
+#include "platform.h"
 
 extern const u8 elish_fpc_begin[], elish_fpc_end[];
 static int overlay;
 
-struct elish_fpc {
-	struct device *dev;
-	struct gpio_desc *reset, *line;
-	struct regulator *supply;
-	struct mutex lock;
-	int irq;
-	bool powered;
-	bool listening;
-	bool fingerdown_wait;
-};
+/* 统一镜像使用 none，同时注册两厂接口，不以历史缓存限定本次探测。 */
+static char vendor[16] = "none";
+module_param_string(vendor, vendor, sizeof(vendor), 0444);
 
 static irqreturn_t fpc_irq(int irq, void *data)
 {
 	struct elish_fpc *fp = data;
 
-	/* 只为 HAL 正在等待的手指按下事件维持唤醒，复位和采集过程也会触发 IRQ。 */
-	if (xchg(&fp->fingerdown_wait, false) && device_may_wakeup(fp->dev))
+	if (READ_ONCE(fp->goodix_active)) {
+		goodix_irq(fp);
+		return IRQ_HANDLED;
+	}
+	/* 原厂 fpc1540 每次中断均持 2s 唤醒锁，避免 wait_finger_lost 与采集期落回 s2idle。 */
+	if (device_may_wakeup(fp->dev))
 		pm_wakeup_event(fp->dev, 2000);
 	sysfs_notify(&fp->dev->kobj, NULL, "irq");
 	return IRQ_HANDLED;
 }
 
-static void fpc_listen(struct elish_fpc *fp, bool on)
+static void fpc_hw_reset_pulse(struct elish_fpc *fp)
+{
+	/* 原厂 fpc1540 hw_reset 的高(100-200us)、低(5-5.1ms)、高(5-5.1ms)复位移位时序（低有效）。 */
+	gpiod_set_value_cansleep(fp->reset, 0);
+	usleep_range(100, 200);
+	gpiod_set_value_cansleep(fp->reset, 1);
+	usleep_range(5000, 5100);
+	gpiod_set_value_cansleep(fp->reset, 0);
+	usleep_range(5000, 5100);
+}
+
+void elish_fp_listen(struct elish_fpc *fp, bool on)
 {
 	if (fp->listening == on)
 		return;
@@ -57,16 +66,24 @@ static int fpc_power(struct elish_fpc *fp, bool on)
 	/* reset-gpios 低有效，逻辑 1 表示保持复位。 */
 	gpiod_set_value_cansleep(fp->reset, 1);
 	if (on) {
-		ret = regulator_enable(fp->supply);
+		ret = regulator_set_load(fp->supply, 100000);
 		if (ret)
 			return ret;
+		ret = regulator_enable(fp->supply);
+		if (ret) {
+			regulator_set_load(fp->supply, 0);
+			return ret;
+		}
 		usleep_range(100, 1000);
-		gpiod_set_value_cansleep(fp->reset, 0);
+		/* 与原厂 device_prepare(enable) 一致：上电稳定后必须执行完整 5ms 硬件复位，
+		 * 确保 FPC1540 模拟前端与电容基线完成初始化后再交由 QTEE 采集。 */
+		fpc_hw_reset_pulse(fp);
 	} else {
 		usleep_range(100, 1000);
 		ret = regulator_disable(fp->supply);
 		if (ret)
 			return ret;
+		regulator_set_load(fp->supply, 0);
 	}
 	fp->powered = on;
 	return 0;
@@ -75,7 +92,7 @@ static int fpc_power(struct elish_fpc *fp, bool on)
 static ssize_t power_cfg_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
-	/* 该机型仅接 L4C，拒绝其他机型的供电配置。 */
+	/* FPC 只接 L4C，不接受另一种供电配置。 */
 	if (!sysfs_streq(buf, "1V8"))
 		return -EINVAL;
 	return count;
@@ -89,10 +106,12 @@ static ssize_t request_vreg_store(struct device *dev, struct device_attribute *a
 	int ret = 0;
 
 	guard(mutex)(&fp->lock);
+	if (fp->goodix_active)
+		return -EBUSY;
 	if (sysfs_streq(buf, "enable")) {
-		fpc_listen(fp, true);
+		elish_fp_listen(fp, true);
 	} else if (sysfs_streq(buf, "disable")) {
-		fpc_listen(fp, false);
+		elish_fp_listen(fp, false);
 		WRITE_ONCE(fp->fingerdown_wait, false);
 		ret = fpc_power(fp, false);
 	} else {
@@ -112,6 +131,8 @@ static ssize_t device_prepare_store(struct device *dev, struct device_attribute 
 	if (!on && !sysfs_streq(buf, "disable"))
 		return -EINVAL;
 	guard(mutex)(&fp->lock);
+	if (fp->goodix_active)
+		return -EBUSY;
 	ret = fpc_power(fp, on);
 	return ret ? ret : count;
 }
@@ -127,13 +148,7 @@ static ssize_t hw_reset_store(struct device *dev, struct device_attribute *attr,
 	guard(mutex)(&fp->lock);
 	if (!fp->powered)
 		return -EHOSTDOWN;
-	/* 原厂 hw_reset 的高、低、高电平时序。 */
-	gpiod_set_value_cansleep(fp->reset, 0);
-	usleep_range(100, 200);
-	gpiod_set_value_cansleep(fp->reset, 1);
-	usleep_range(5000, 5100);
-	gpiod_set_value_cansleep(fp->reset, 0);
-	usleep_range(5000, 5100);
+	fpc_hw_reset_pulse(fp);
 	return count;
 }
 static DEVICE_ATTR_WO(hw_reset);
@@ -164,7 +179,9 @@ static ssize_t irq_enable_store(struct device *dev, struct device_attribute *att
 	if (!on && !sysfs_streq(buf, "disable"))
 		return -EINVAL;
 	guard(mutex)(&fp->lock);
-	fpc_listen(fp, on);
+	if (fp->goodix_active)
+		return -EBUSY;
+	elish_fp_listen(fp, on);
 	return count;
 }
 static DEVICE_ATTR_WO(irq_enable);
@@ -180,6 +197,8 @@ static ssize_t wakeup_enable_store(struct device *dev, struct device_attribute *
 		return -EINVAL;
 	/* 这是状态开关。原厂 HAL 每轮采集都写 enable，同一状态不能重复注册唤醒源。 */
 	guard(mutex)(&fp->lock);
+	if (fp->goodix_active)
+		return -EBUSY;
 	if (device_may_wakeup(dev) == on)
 		return count;
 	ret = device_set_wakeup_enable(dev, on);
@@ -195,6 +214,9 @@ static ssize_t fingerdown_wait_store(struct device *dev, struct device_attribute
 
 	if (!on && !sysfs_streq(buf, "disable"))
 		return -EINVAL;
+	guard(mutex)(&fp->lock);
+	if (fp->goodix_active)
+		return -EBUSY;
 	WRITE_ONCE(fp->fingerdown_wait, on);
 	return count;
 }
@@ -243,8 +265,17 @@ static int fpc_probe(struct platform_device *pdev)
 	/* 由系统挂起流程管理唤醒 IRQ，不在指纹中断里直接操作显示面板。 */
 	device_set_wakeup_capable(dev, true);
 	ret = devm_pm_set_wake_irq(dev, fp->irq);
-	if (ret)
+	if (ret) {
 		device_set_wakeup_capable(dev, false);
+		return ret;
+	}
+	if (!strcmp(vendor, "fpc"))
+		return 0;
+	ret = goodix_register(fp);
+	if (ret && strcmp(vendor, "goodix") && ret != -EPROBE_DEFER) {
+		dev_warn(dev, "Goodix unavailable (%d), retaining FPC interface\n", ret);
+		return 0;
+	}
 	return ret;
 }
 
@@ -252,7 +283,7 @@ static void fpc_remove(struct platform_device *pdev)
 {
 	struct elish_fpc *fp = platform_get_drvdata(pdev);
 
-	fpc_listen(fp, false);
+	elish_fp_listen(fp, false);
 	device_init_wakeup(&pdev->dev, false);
 	fpc_power(fp, false);
 	regulator_set_load(fp->supply, 0);
@@ -266,6 +297,7 @@ static struct platform_driver fpc_driver = {
 	.remove = fpc_remove,
 	.driver = {
 		.name = "elish-fpc",
+		.suppress_bind_attrs = true,
 		.of_match_table = fpc_ids,
 		.dev_groups = fpc_groups,
 	},
@@ -277,6 +309,10 @@ static int __init fpc_init(void)
 
 	if (!of_machine_is_compatible("xiaomi,elish"))
 		return -ENODEV;
+	if (!strcmp(vendor, "goodix"))
+		fpc_driver.driver.dev_groups = NULL;
+	else if (strcmp(vendor, "fpc") && strcmp(vendor, "none"))
+		return -EINVAL;
 	ret = platform_driver_register(&fpc_driver);
 	if (ret)
 		return ret;
@@ -295,4 +331,4 @@ static void __exit fpc_exit(void)
 module_init(fpc_init);
 module_exit(fpc_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Xiaomi elish FPC platform resources");
+MODULE_DESCRIPTION("Xiaomi elish shared FPC / Goodix platform resources");

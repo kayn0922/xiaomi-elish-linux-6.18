@@ -1,0 +1,130 @@
+Subject: [PATCH] power: elish: freeze PPS worker and hold wakeup while PPS charge pump is active
+
+67W PPS 双电荷泵直充运行期间受 USB-PD 3.0 10s PPS keepalive 与
+SC8551/BQ25970 5s 硬件看门狗约束。此前 elish_cp_pps 工作队列未设
+WQ_FREEZABLE 且 PPS 活跃期未持 wakeup_source，导致纯充电头息屏进入
+s2idle 后充电头和电荷泵双双超时，且唤醒早期在 resume_device_irqs()
+完成前抢跑发 PD 请求，引发连续 Hard Reset 与 PORT_RESET 充电断流。
+
+本补丁：
+1. 将 elish_cp_pps 工作队列改为 WQ_FREEZABLE，杜绝唤醒早期中断未恢复时抢跑；
+2. 仅在 PPS 直充活跃期持有 wakeup_source，退出 PPS（满充尾段/温控/拔线）后
+   立即释放，保留普通固定档充电允许 s2idle 待机的省电行为；
+3. 增加 system sleep pm_ops 兜底：若系统挂起，先停队列并优雅退出 PPS，恢复后重续。
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -21,6 +21,7 @@
+ #include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/pm.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/workqueue.h>
+@@ -109,6 +110,7 @@
+ 	bool cp_active;
+ 	bool pps_active;
+ 	bool pps_probed;
++	bool pps_awake;
+ 	int detected_pps_w;
+ 	bool mi_pd_auth;
+ 	int pps_eagain_cnt;
+@@ -262,6 +264,18 @@
+ 	return 0;
+ }
+ 
++static void elish_cp_set_pps_awake(struct elish_cp_mon *cp, bool awake)
++{
++	if (!cp || cp->pps_awake == awake)
++		return;
++	/* 仅 67W PPS 闭环活跃期间保活，避免 s2idle 破坏 10s PPS 合同与 5s 硬件看门狗。 */
++	if (awake)
++		pm_stay_awake(&cp->client->dev);
++	else
++		pm_relax(&cp->client->dev);
++	cp->pps_awake = awake;
++}
++
+ static void elish_cp_stop_pps(struct elish_cp_mon *master, struct power_supply *tcpm,
+ 			      const char *reason)
+ {
+@@ -278,6 +292,7 @@
+ 	master->req_mv = 0;
+ 	master->req_ma = 0;
+ 	master->low_curr_cnt = 0;
++	elish_cp_set_pps_awake(master, false);
+ }
+ 
+ static void elish_cp_pps_work(struct work_struct *work)
+@@ -381,6 +396,7 @@
+ 					 "PPS APDO detected (%dW, vmax=%duV imax=%duA, allow_cp=%d vbat=%dmV)\n",
+ 					 cp->detected_pps_w, vmax.intval, cmax.intval, allow_cp, vbat_mv);
+ 				cp->pps_active = true;
++				elish_cp_set_pps_awake(cp, true);
+ 				cp->req_mv = clamp((vbat_mv * 2) + 240, ELISH_CP_PPS_MIN_MV, ELISH_CP_PPS_MAX_MV);
+ 				cp->req_mv = (cp->req_mv / 20) * 20;
+ 				cp->req_ma = ELISH_CP_PPS_INIT_MA;
+@@ -1061,7 +1077,9 @@
+ 				cp->usb_psy = NULL;
+ 			}
+ 		}
+-		cp->wq = alloc_ordered_workqueue("elish_cp_pps", 0);
++		if (devm_device_init_wakeup(&client->dev))
++			dev_warn(&client->dev, "failed to init PPS wakeup source\n");
++		cp->wq = alloc_ordered_workqueue("elish_cp_pps", WQ_FREEZABLE);
+ 		if (cp->wq) {
+ 			cp->psy_nb.notifier_call = elish_cp_psy_cb;
+ 			if (!power_supply_reg_notifier(&cp->psy_nb))
+@@ -1117,6 +1135,43 @@
+ 	mutex_unlock(&elish_slave_lock);
+ }
+ 
++static int elish_cp_suspend(struct device *dev)
++{
++	struct elish_cp_mon *cp = dev_get_drvdata(dev);
++	struct power_supply *tcpm;
++
++	if (!cp || cp->cfg->is_ln8000 || !cp->cfg->is_master)
++		return 0;
++
++	cancel_delayed_work_sync(&cp->pps_work);
++	cancel_work_sync(&cp->qc_notify_work);
++
++	tcpm = find_tcpm_psy();
++	mutex_lock(&cp->lock);
++	mutex_lock(&elish_slave_lock);
++	if (cp->pps_active || cp->cp_active)
++		elish_cp_stop_pps(cp, tcpm, "system suspend");
++	mutex_unlock(&elish_slave_lock);
++	mutex_unlock(&cp->lock);
++	if (tcpm)
++		power_supply_put(tcpm);
++	return 0;
++}
++
++static int elish_cp_resume(struct device *dev)
++{
++	struct elish_cp_mon *cp = dev_get_drvdata(dev);
++
++	if (!cp || cp->cfg->is_ln8000 || !cp->cfg->is_master)
++		return 0;
++
++	if (cp->wq)
++		queue_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(500));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(elish_cp_pm_ops, elish_cp_suspend, elish_cp_resume);
++
+ static const struct elish_cp_chip_cfg bq2597x_master_cfg = {
+ 	.type = CP_CHIP_BQ2597X_MASTER,
+ 	.psy_name = "cp-bq2597x-m",
+@@ -1165,6 +1220,7 @@
+ 	.driver = {
+ 		.name = "elish-chargepump-mon",
+ 		.of_match_table = elish_cp_of_match,
++		.pm = pm_sleep_ptr(&elish_cp_pm_ops),
+ 	},
+ 	.probe = elish_cp_probe,
+ 	.remove = elish_cp_remove,

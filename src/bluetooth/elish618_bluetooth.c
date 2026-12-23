@@ -90,6 +90,19 @@ static const char* kCbDescriptor  = "android.hardware.bluetooth.IBluetoothHciCal
 static const char* kIfaceHash     = "1ce66c3f521da97079f169b56452be7371c4a61f";
 static const int32_t kIfaceVer    = 1;
 
+/*
+ * HyperOS 4 蓝牙协议栈在连接任意 HID 外设（蓝牙键盘/鼠标/手柄）时，
+ * bta_hh_co_open() 会在 BT Service Call 回调线程同步调用
+ * AServiceManager_waitForService("vendor.xiaomi.hw.touchfeature.ITouchFeature/default")。
+ * elish 原厂 vendor 仅带旧版 HIDL 1.0，缺少此 AIDL 服务会导致蓝牙回调线程永久死锁，
+ * 既无法创建 /dev/uhid 输入设备也无法继续扫描。此处按 vendor.xiaomi.hw.touchfeature-V1-ndk.so
+ * 精确事务号提供无阻塞 V1 兼容桩。
+ */
+static const char* kTfDescriptor = "vendor.xiaomi.hw.touchfeature.ITouchFeature";
+static const char* kTfInstance   = "vendor.xiaomi.hw.touchfeature.ITouchFeature/default";
+static const char* kTfIfaceHash  = "734e11ac1aabda7e8d55c6a8d162630186d35915";
+static const int32_t kTfIfaceVer = 1;
+
 enum {
     TX_CLOSE                 = FIRST_CALL_TRANSACTION + 0, /* 1 */
     TX_INITIALIZE            = FIRST_CALL_TRANSACTION + 1, /* 2 */
@@ -120,6 +133,7 @@ enum {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static AIBinder_Class* g_hci_class = NULL;
 static AIBinder_Class* g_cb_class  = NULL;
+static AIBinder_Class* g_tf_class  = NULL;
 static AIBinder_DeathRecipient* g_death_recipient = NULL;
 
 static int       g_bt_fd     = -1;
@@ -549,6 +563,57 @@ static binder_status_t hci_on_transact(AIBinder* binder, transaction_code_t code
     }
 }
 
+static binder_status_t tf_on_transact(AIBinder* binder, transaction_code_t code,
+                                      const AParcel* in, AParcel* out) {
+    (void)binder;
+    (void)in;
+
+    if (code == TX_GET_INTERFACE_VERSION) {
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32(out, kTfIfaceVer);
+    }
+    if (code == TX_GET_INTERFACE_HASH) {
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeString(out, kTfIfaceHash, (int32_t)strlen(kTfIfaceHash));
+    }
+
+    switch (code) {
+    /* getModeCurValue/Default/Max/Min, modeReset, setModeLongValue, setModeValue, register/unregisterCallback */
+    case FIRST_CALL_TRANSACTION + 0:
+    case FIRST_CALL_TRANSACTION + 1:
+    case FIRST_CALL_TRANSACTION + 2:
+    case FIRST_CALL_TRANSACTION + 3:
+    case FIRST_CALL_TRANSACTION + 6:
+    case FIRST_CALL_TRANSACTION + 7:
+    case FIRST_CALL_TRANSACTION + 8:
+    case FIRST_CALL_TRANSACTION + 11:
+    case FIRST_CALL_TRANSACTION + 12: {
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32(out, 0);
+    }
+    /* getModeValue -> int32[] */
+    case FIRST_CALL_TRANSACTION + 4: {
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32Array(out, NULL, 0);
+    }
+    /* getTouchEvent, getModeCurValueString, getModeWhiteList, setModePackageName -> String */
+    case FIRST_CALL_TRANSACTION + 5:
+    case FIRST_CALL_TRANSACTION + 9:
+    case FIRST_CALL_TRANSACTION + 10:
+    case FIRST_CALL_TRANSACTION + 13: {
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeString(out, "", 0);
+    }
+    default:
+        return STATUS_UNKNOWN_TRANSACTION;
+    }
+}
+
 int main(void) {
     ALOGI("starting elish618 AIDL IBluetoothHci V1 mainline HCI_CHANNEL_USER service");
     ABinderProcess_setThreadPoolMaxThreadCount(4);
@@ -556,8 +621,9 @@ int main(void) {
 
     g_hci_class = AIBinder_Class_define(kHciDescriptor, noop_on_create, noop_on_destroy, hci_on_transact);
     g_cb_class  = AIBinder_Class_define(kCbDescriptor,  noop_on_create, noop_on_destroy, noop_on_transact);
+    g_tf_class  = AIBinder_Class_define(kTfDescriptor,  noop_on_create, noop_on_destroy, tf_on_transact);
     g_death_recipient = AIBinder_DeathRecipient_new(on_client_died);
-    if (!g_hci_class || !g_cb_class || !g_death_recipient) {
+    if (!g_hci_class || !g_cb_class || !g_tf_class || !g_death_recipient) {
         ALOGE("failed to initialize Binder classes");
         return 1;
     }
@@ -569,6 +635,15 @@ int main(void) {
     if (st != STATUS_OK) {
         ALOGE("AServiceManager_addService(%s) failed: %d", kHciInstance, st);
         return 1;
+    }
+
+    AIBinder* tf_binder = AIBinder_new(g_tf_class, (void*)0x1);
+    AIBinder_markVintfStability(tf_binder);
+    binder_status_t tf_st = AServiceManager_addService(tf_binder, kTfInstance);
+    if (tf_st != STATUS_OK) {
+        ALOGW("AServiceManager_addService(%s) failed: %d", kTfInstance, tf_st);
+    } else {
+        ALOGI("registered %s compatibility stub", kTfInstance);
     }
 
     ALOGI("registered %s successfully", kHciInstance);

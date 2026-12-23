@@ -271,6 +271,7 @@ typedef struct elish_stream_out {
     int pcm_fd;
     bool standby;
     uint64_t rendered_frames;
+    uint64_t session_start_frames;
     int16_t conv_buf[HW_BUFFER_FRAMES * HW_CHANNELS];
 } elish_stream_out_t;
 
@@ -326,6 +327,7 @@ ELISH_AUDIO_INTERNAL int configure_playback_route(bool use_headphone, audio_mode
 ELISH_AUDIO_INTERNAL int open_alsa_pcm(const char *devnode, bool is_capture);
 
 /* audio_streams.c */
+ELISH_AUDIO_INTERNAL int apply_output_route_locked(elish_audio_device_t *adev, bool headphone);
 ELISH_AUDIO_INTERNAL uint32_t out_get_sample_rate(const audio_stream_t *s);
 ELISH_AUDIO_INTERNAL int out_set_sample_rate(audio_stream_t *s, uint32_t rate);
 ELISH_AUDIO_INTERNAL size_t out_get_buffer_size(const audio_stream_t *s);

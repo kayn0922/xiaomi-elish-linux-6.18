@@ -1,0 +1,158 @@
+Subject: [PATCH] power: elish: check both pump dies and reject invalid PPS limits
+
+Register reference: MiCode/Xiaomi_Kernel_OpenSource 52a2f180865f8368828985d6384130acd093fa93
+drivers/power/supply/ti/bq25970_reg.h and bq2597x_charger.c
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -35,1 +35,2 @@
++#define BQ2597X_REG_FLT_STAT		0x10
+ #define BQ2597X_REG_FLT_FLAG		0x11	/* OVP/OCP/TS/TDIE 故障标志 */
+@@ -46,1 +47,1 @@
+-#define BQ2597X_REG_TDIE_ADC1		0x24	/* 0.5 C/LSB */
++#define BQ2597X_REG_TDIE_ADC1		0x26	/* 0x24 是 TSBAT，TDIE 为 0.5°C/LSB */
+@@ -124,2 +125,4 @@
+ static DEFINE_MUTEX(g_cp_list_lock);
++/* 充电协商会间接查询列表，单独保护从泵生命周期，避免递归获取列表锁。 */
++static DEFINE_MUTEX(elish_slave_lock);
+ static struct elish_cp_mon *g_bq_master;
+@@ -189,7 +192,19 @@
+-static void bq2597x_kick_wd(struct elish_cp_mon *cp)
++static int bq2597x_kick_wd(struct elish_cp_mon *cp)
+ {
+-	if (!cp || cp->cfg->is_ln8000)
+-		return;
+ 	/* 重写 WD=5s 刷新硬件看门狗计时器 */
+-	bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
++	return bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
++}
++
++static bool bq2597x_safe_for_pps(struct elish_cp_mon *cp)
++{
++	s16 die;
++
++	/* 先看实时状态，再读锁存标志。bit7 是电池过压，读失败也不能继续。 */
++	if (i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_STAT) != 0 ||
++	    i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_FLAG) != 0 ||
++	    elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &die))
++		return false;
++
++	/* ADC 未就绪时为零，不能把缺失的温度当成冷机。 */
++	return die > 0 && die * 5 < ELISH_CP_TDIE_MAX_DECIC;
+ }
+@@ -255,2 +270,2 @@
+-	s16 ibus_m = 0, ibus_s = 0, tdie_m = 0;
+-	int flt_m, flt_s = 0, total_ibus = 0;
++	s16 ibus_m, ibus_s;
++	int total_ibus;
+@@ -259,6 +274,14 @@
+ 	mutex_lock(&cp->lock);
++	mutex_lock(&elish_slave_lock);
+ 
+-	if (!tcpm)
++	if (!tcpm) {
++		if (cp->pps_active)
++			elish_cp_stop_pps(cp, NULL, "lost TCPM");
+ 		goto out_resched;
++	}
++	if (cp->pps_active && !g_bq_slave) {
++		elish_cp_stop_pps(cp, tcpm, "lost slave pump");
++		goto out_put;
++	}
+ 
+ 	if (!fast_charge_enable) {
+@@ -313,1 +336,1 @@
+-		if (!allow_cp || (cp->last_vmax_uv < 9000000 && fixed_w < 18)) {
++		if (!g_bq_slave || !allow_cp || (cp->last_vmax_uv < 9000000 && fixed_w < 18)) {
+@@ -380,6 +403,1 @@
+-	flt_m = i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_FLAG);
+-	if (g_bq_slave)
+-		flt_s = i2c_smbus_read_byte_data(g_bq_slave->client, BQ2597X_REG_FLT_FLAG);
+-	if (elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &tdie_m) ||
+-	    flt_m < 0 || (flt_m & 0x7f) || flt_s < 0 || (flt_s & 0x7f) ||
+-	    (tdie_m * 5) >= ELISH_CP_TDIE_MAX_DECIC) {
++	if (!bq2597x_safe_for_pps(cp) || !bq2597x_safe_for_pps(g_bq_slave)) {
+@@ -391,4 +409,10 @@
+-	max_ma = ELISH_CP_PPS_MAX_MA;
+-	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) == 0 &&
+-	    cmax.intval > 0)
+-		max_ma = min(max_ma, cmax.intval / 1000);
++	/* 合同丢失时不能以上次的电流或驱动最大值替代。 */
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) ||
++	    online.intval != 2 ||
++	    power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) ||
++	    power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) ||
++	    cmax.intval < 50000 || vmax.intval < ELISH_CP_PPS_MIN_MV * 1000) {
++		elish_cp_stop_pps(cp, tcpm, "invalid PPS limits");
++		goto out_put;
++	}
++	max_ma = min(ELISH_CP_PPS_MAX_MA, cmax.intval / 50000 * 50);
+@@ -399,3 +423,1 @@
+-	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) == 0 &&
+-	    vmax.intval > 0)
+-		target_mv = min(target_mv, vmax.intval / 1000);
++	target_mv = min(target_mv, vmax.intval / 1000);
+@@ -427,16 +449,15 @@
+-	bq2597x_kick_wd(cp);
+-	if (!cp->cp_active) {
+-		if (bq2597x_set_chg_en(cp, true) == 0)
+-			cp->cp_active = true;
+-	}
+-	if (g_bq_slave) {
+-		bq2597x_kick_wd(g_bq_slave);
+-		bq2597x_set_chg_en(g_bq_slave, cp->cp_active && target_ma >= ELISH_CP_SLAVE_ON_MA);
++	if (bq2597x_kick_wd(cp) || bq2597x_kick_wd(g_bq_slave) ||
++	    (!cp->cp_active && bq2597x_set_chg_en(cp, true)) ||
++	    bq2597x_set_chg_en(g_bq_slave, target_ma >= ELISH_CP_SLAVE_ON_MA)) {
++		elish_cp_stop_pps(cp, tcpm, "pump control failed");
++		goto out_put;
+ 	}
++	cp->cp_active = true;
+ 
+ 	/* 监测实际输入电流，满充尾段电流过低自动退出直充转普通 PD 收尾 */
+-	if (elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &ibus_m) == 0)
+-		total_ibus += max_t(int, ibus_m, 0);
+-	if (g_bq_slave &&
+-	    elish_cp_read_be16(g_bq_slave->client, BQ2597X_REG_IBUS_ADC1, &ibus_s) == 0)
+-		total_ibus += max_t(int, ibus_s, 0);
++	if (elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &ibus_m) ||
++	    elish_cp_read_be16(g_bq_slave->client, BQ2597X_REG_IBUS_ADC1, &ibus_s)) {
++		elish_cp_stop_pps(cp, tcpm, "pump current unavailable");
++		goto out_put;
++	}
++	total_ibus = max_t(int, ibus_m, 0) + max_t(int, ibus_s, 0);
+@@ -457,2 +478,3 @@
+ out_resched:
++	mutex_unlock(&elish_slave_lock);
+ 	mutex_unlock(&cp->lock);
+@@ -933,1 +955,2 @@
++		dev_info(&client->dev, "charge pump REG_13=0x%02x\n", id);
+ 		id &= BQ2597X_PART_ID_MASK;
+@@ -977,8 +1000,9 @@
+-	mutex_lock(&g_cp_list_lock);
+-	if (!cfg->is_ln8000) {
+-		if (cfg->is_master)
+-			g_bq_master = cp;
+-		else
+-			g_bq_slave = cp;
++	if (!cfg->is_ln8000 && cfg->is_master) {
++		mutex_lock(&g_cp_list_lock);
++		g_bq_master = cp;
++		mutex_unlock(&g_cp_list_lock);
++	} else if (!cfg->is_ln8000) {
++		mutex_lock(&elish_slave_lock);
++		g_bq_slave = cp;
++		mutex_unlock(&elish_slave_lock);
+ 	}
+-	mutex_unlock(&g_cp_list_lock);
+@@ -1048,1 +1074,3 @@
++		mutex_lock(&elish_slave_lock);
+ 		elish_cp_stop_pps(cp, tcpm, "driver remove");
++		mutex_unlock(&elish_slave_lock);
+@@ -1060,3 +1086,5 @@
++	mutex_unlock(&g_cp_list_lock);
++	mutex_lock(&elish_slave_lock);
+ 	if (g_bq_slave == cp)
+ 		g_bq_slave = NULL;
+-	mutex_unlock(&g_cp_list_lock);
++	mutex_unlock(&elish_slave_lock);

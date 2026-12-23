@@ -114,6 +114,15 @@ echo "==> 图形缓冲区分配服务"
   -lbinder_ndk -llog -ldl -lc \
   -o "${GFX_OUT}/elish618_allocator"
 
+echo "==> 主线温区只读上报服务"
+"${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ -Wl,-s \
+  -Isrc/aidl/include src/thermal/elish618_thermal.cpp \
+  -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined -lbinder_ndk -llog \
+  -o "${GFX_OUT}/elish618_thermal"
+
+echo "==> 息屏无线服务事件等待工具"
+"${CLANG64}" -O2 -fPIE -pie -Wl,-s src/wifi/elish618_wait_wifi.c -o "${GFX_OUT}/elish618_wait_wifi"
+
 echo "==> Composer3 显示服务"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
   -I"src" \

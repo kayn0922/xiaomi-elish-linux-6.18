@@ -1,0 +1,33 @@
+/* K81A 原厂 DTBO 的 100 kΩ 热敏电阻输入。仅接入 ADC，保留原有 TSENS
+ * 和 PMIC 保护；不把板上 CPU 附近的热敏电阻直接当机身表面温度。
+ */
+&pm8150_adc {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel@4d {
+		reg = <0x4d>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "skin_therm";
+	};
+
+	channel@4e {
+		reg = <0x4e>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "pa_therm1";
+	};
+};
+
+&pm8150l_adc {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	channel@4e {
+		reg = <0x4e>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "skin_msm_therm";
+	};
+};

@@ -5,4 +5,44 @@
 &wcd938x {
 	qcom,hphl-jack-type-normally-closed;
 	qcom,ground-jack-type-normally-closed;
+	mode-switch;
+};
+
+/* 原厂 kona DTB 的 884000.i2c / 0x42。电源由板端保持，不能借用另一块板的 GPIO。 */
+&i2c15 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+		mode-switch;
+		orientation-switch;
+
+		port {
+			elish_sbu_mux: endpoint {
+				remote-endpoint = <&elish_typec_sbu>;
+			};
+		};
+	};
+};
+
+&pm8150b_typec {
+	connector {
+		accessory-mode-audio;
+		/* Type-C 框架先通知图连接的 FSA，再通知引用的编解码器。 */
+		mode-switch = <&wcd938x>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@2 {
+				reg = <2>;
+				elish_typec_sbu: endpoint {
+					remote-endpoint = <&elish_sbu_mux>;
+				};
+			};
+		};
+	};
 };

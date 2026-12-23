@@ -8,7 +8,15 @@ IMAGE_NAME="${IMAGE_NAME:-elish-kernel-builder:arm64}"
 VOLUME_NAME="${VOLUME_NAME:-elish-6.18.32}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)}"
 KERNEL_VER="6.18.32"
+DIST_DIR="${ELISH_DIST_DIR:-${ROOT_DIR}/dist}"
 SIGNING_ARGS=()
+CACHE_ARGS=()
+if [ -n "${ELISH_MSM_CACHE_VOLUME:-}" ]; then
+  # 只读复用相同 MSM 寄存器描述生成的头文件，其他目标仍在新卷中编译。
+  MSM_PATH="out-${KERNEL_VER}/drivers/gpu/drm/msm/generated"
+  CACHE_ARGS=(--mount "type=volume,src=${ELISH_MSM_CACHE_VOLUME},dst=/work/${MSM_PATH},volume-subpath=${MSM_PATH},readonly"
+              --mount "type=volume,src=${ELISH_MSM_CACHE_VOLUME},dst=/cached-msm,volume-subpath=linux-${KERNEL_VER}/drivers/gpu/drm/msm,readonly")
+fi
 
 if [ -n "${ELISH_MODULE_SIGNING_KEY:-}" ]; then
   if [ ! -f "${ELISH_MODULE_SIGNING_KEY}" ] || [ ! -r "${ELISH_MODULE_SIGNING_KEY}" ]; then
@@ -20,7 +28,7 @@ if [ -n "${ELISH_MODULE_SIGNING_KEY:-}" ]; then
                 --env ELISH_SIGNING_KEY=/run/elish-module-signing.pem)
 fi
 
-mkdir -p "${ROOT_DIR}/dist" "${ROOT_DIR}/dist/dtbs" "${ROOT_DIR}/build"
+mkdir -p "${DIST_DIR}/dtbs" "${ROOT_DIR}/build"
 
 if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
   echo "==> 本地未找到构建容器镜像 ${IMAGE_NAME}，正在从 deploy/Dockerfile 构建..."
@@ -32,9 +40,20 @@ if [ ! -d "${ROOT_DIR}/firmware/qcom" ] || [ ! -d "${ROOT_DIR}/firmware/novatek"
   exit 1
 fi
 
+# cfg80211 在 vendor 挂载前请求签名库，它和 QCA6390 自身的 regdb.bin 不能互换。
+REGDB=wireless-regdb-2026.09.03
+REGDB_ARCHIVE="${ROOT_DIR}/build/${REGDB}.tar.xz"
+if [ ! -s "$REGDB_ARCHIVE" ]; then
+  curl -fL --remove-on-error "https://cdn.kernel.org/pub/software/network/wireless-regdb/${REGDB}.tar.xz" -o "$REGDB_ARCHIVE"
+fi
+printf '%s  %s\n' b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d "$REGDB_ARCHIVE" | shasum -a 256 -c -
+tar -xJf "$REGDB_ARCHIVE" -C "${ROOT_DIR}/firmware" --strip-components=1 \
+  "$REGDB/regulatory.db" "$REGDB/regulatory.db.p7s"
+
 docker run --rm \
   ${SIGNING_ARGS[@]+"${SIGNING_ARGS[@]}"} \
   -v "${VOLUME_NAME}:/work" \
+  ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
   -v "${ROOT_DIR}/build:/host-build" \
   -v "${ROOT_DIR}/config:/host-config:ro" \
   -v "${ROOT_DIR}/src/kernel:/elish-kernel:ro" \
@@ -43,7 +62,7 @@ docker run --rm \
   -v "${ROOT_DIR}/src/ashmem_elish:/src/ashmem_elish:ro" \
   -v "${ROOT_DIR}/src/dual_fuel_gauge:/src/dual_fuel_gauge:ro" \
   -v "${ROOT_DIR}/src/qtee:/src/qtee:ro" \
-  -v "${ROOT_DIR}/dist:/host-dist" \
+  -v "${DIST_DIR}:/host-dist" \
   "${IMAGE_NAME}" bash -c "
 set -euo pipefail
 SRC=/work/linux-${KERNEL_VER}
@@ -69,7 +88,7 @@ fi
 cd \"\${SRC}\"
 
 echo '==> 检查并幂等应用 elish ${KERNEL_VER} 内核补丁...'
-for pf in /host-patches/0001-*.patch /host-patches/000[4-9]-*.patch /host-patches/001[01689]-*.patch /host-patches/002[0-6]-*.patch; do
+for pf in /host-patches/0001-*.patch /host-patches/000[4-9]-*.patch /host-patches/001[01689]-*.patch /host-patches/00[2-6][0-9]-*.patch; do
   if [ -f \"\${pf}\" ]; then
     stamp=\".applied_\$(basename \"\${pf}\")\"
     # 反向预检须固定方向，不能让 patch 自动切回正向并把未应用项误判为已应用。
@@ -86,6 +105,11 @@ done
 
 # 显示与触控直接使用工程中的完整驱动，旧卷的补丁标记不能参与此目录的构建。
 cp -a /elish-kernel/. ./
+if [ -d /cached-msm ]; then
+  cmp /cached-msm/Makefile drivers/gpu/drm/msm/Makefile
+  diff -qr /cached-msm/registers drivers/gpu/drm/msm/registers
+  ln -sf /bin/false /usr/bin/python3
+fi
 
 if ! grep -Eq 'CONFIG_KEYBOARD_GPIO[)][[:space:]]*[+]=[[:space:]]*gpio_keys[.]o' drivers/input/keyboard/Makefile; then
   echo '错误: 工作卷的键盘 Makefile 缺少 gpio_keys.o，请使用默认卷或指定新的 VOLUME_NAME。' >&2
@@ -103,9 +127,9 @@ if ! grep -q '^CONFIG_QFMT_V2=y$' \"\${OUT}/.config\"; then
   echo '错误: userdata 挂载需要内建的 V2 配额格式驱动。' >&2
   exit 1
 fi
-for opt in USB_XHCI_PLATFORM USB_STORAGE USB_UAS BLK_DEV_SD VFAT_FS EXFAT_FS NLS_UTF8; do
+for opt in DRM_PANEL_NOVATEK_NT36523 OF_DYNAMIC OF_OVERLAY BACKLIGHT_KTZ8866 BT_BREDR BT_LE BT_HIDP UHID HID_GENERIC HID_MULTITOUCH INPUT_EVDEV USB_XHCI_PLATFORM USB_STORAGE USB_UAS BLK_DEV_SD VFAT_FS EXFAT_FS NLS_UTF8 CFG80211_CERTIFICATION_ONUS ATH_REG_DYNAMIC_USER_REG_HINTS; do
   if ! grep -qx \"CONFIG_\${opt}=y\" \"\${OUT}/.config\"; then
-    echo \"错误: OTG 存储缺少内建的 CONFIG_\${opt}。\" >&2
+    echo \"错误: 蓝牙输入或 OTG 存储缺少内建的 CONFIG_\${opt}。\" >&2
     exit 1
   fi
 done

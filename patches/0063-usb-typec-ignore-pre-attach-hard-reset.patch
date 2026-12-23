@@ -1,0 +1,79 @@
+Subject: [PATCH] usb: typec: tcpm: ignore pre-attach Hard Reset before Type-C debounce completes
+
+解决小米原装 67W 充电器首次插入时先断连一次再进入快充的根因：
+1. 插入瞬间若 VBUS 早于 CC 完成识别，原装头在 200 ms CC 消抖（SNK_ATTACH_WAIT，
+   port->attached 仍为 false 且 TCPM 尚未调用 set_pd_rx(true)）期间发出的初始
+   Hard Reset 会被 PM8150B PDPHY 的 PMIC_PDPHY_SIG_RX_IRQ 直接上报给 TCPM。
+2. tcpm.c 的 _tcpm_pd_hard_reset() 仅过滤了 TOGGLING/ERROR_RECOVERY/PORT_RESET，
+   未检查 port->attached，导致状态机从 SNK_ATTACH_WAIT 跳过 SNK_DEBOUNCED ->
+   SNK_ATTACHED 直接进入 HARD_RESET_START -> SNK_WAIT_CAPABILITIES；由于
+   tcpm_snk_attach() 未执行，port->attached 持续为 false，后续 Source_Capabilities
+   被 tcpm_pd_rx_handler() 连续静默丢弃（[0]），触发 ERROR_RECOVERY -> PORT_RESET
+   物理断连一次后才恢复正常。
+3. 在 qcom_pmic_typec_pdphy.c 仅于 rx_enabled 为真时处理 SIG_RX_IRQ/reset_work，
+   并保留 rx_enabled 状态的 RX_ACKNOWLEDGE_REG 写回；同时在 tcpm.c 的
+   _tcpm_pd_hard_reset() 中忽略 !port->attached 阶段的预附着 Hard Reset，保证
+   Type-C 消抖完整走完 SNK_ATTACHED 并一次进入 67W Mi-PD/PPS 快充。
+
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -146,10 +146,14 @@ static void qcom_pmic_typec_pdphy_sig_reset_work(struct work_struct *work)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++	if (!pmic_typec_pdphy->rx_enabled) {
++		spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++		return;
++	}
+ 
+ 	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
+ 	qcom_pmic_typec_pdphy_reset_off(pmic_typec_pdphy);
+ 
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+ 	tcpm_pd_hard_reset(pmic_typec_pdphy->tcpm_port);
+@@ -361,13 +365,17 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
+ 	if (ret)
+ 		goto done;
+ 
++	/* 仅在 rx_enabled 开启时归还硬件 RX 令牌并上报，避免消抖前杂包反向打开 ACK。 */
+ 	/* Return ownership of RX buffer to hardware */
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+-			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
++			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG,
++			   !pmic_typec_pdphy->rx_enabled);
+ 
+ done:
++	if (!pmic_typec_pdphy->rx_enabled)
++		ret = -EAGAIN;
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+ 	if (!ret) {
+ 		dev_vdbg(dev, "pd_receive: handing %d bytes to tcpm\n", size);
+ 		tcpm_pd_receive(pmic_typec_pdphy->tcpm_port, &msg, TCPC_TX_SOP);
+@@ -386,7 +394,8 @@ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
+ 					  TCPC_TX_SUCCESS);
+ 		break;
+ 	case PMIC_PDPHY_SIG_RX_IRQ:
+-		schedule_work(&pmic_typec_pdphy->reset_work);
++		if (READ_ONCE(pmic_typec_pdphy->rx_enabled))
++			schedule_work(&pmic_typec_pdphy->reset_work);
+ 		break;
+ 	case PMIC_PDPHY_MSG_TX_IRQ:
+ 		tcpm_pd_transmit_complete(pmic_typec_pdphy->tcpm_port,
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -6535,6 +6535,13 @@ static void _tcpm_pd_hard_reset(struct tcpm_port *port)
+ 	default:
+ 		break;
+ 	}
++	/*
++	 * Type-C 消抖未完成（port->attached 为 false）前不能进入 HARD_RESET_START，
++	 * 否则 SNK_HARD_RESET_SINK_ON 会绕过 tcpm_snk_attach() 导致后续所有 PD RX
++	 * 因 !port->attached 被静默丢弃并触发一次 ERROR_RECOVERY -> PORT_RESET 断连。
++	 */
++	if (!port->attached)
++		return;
+ 
+ 	if (port->ams != NONE_AMS)
+ 		port->ams = NONE_AMS;

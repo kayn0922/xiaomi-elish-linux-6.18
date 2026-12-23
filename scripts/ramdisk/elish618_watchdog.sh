@@ -6,15 +6,6 @@ case "$(uname -r)" in
   *) exit 0 ;;
 esac
 
-trigger_fastboot() {
-  logk "CRITICAL: $1 -> forcing reboot to bootloader!"
-  sync
-  /system/bin/reboot bootloader 2>/dev/null || setprop sys.powerctl reboot,bootloader 2>/dev/null || true
-  sleep 3
-  echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
-  echo b > /proc/sysrq-trigger 2>/dev/null || true
-}
-
 is_usb_configured() {
   for st in /sys/class/udc/*/state; do
     if [ -f "$st" ] && [ "$(cat "$st" 2>/dev/null)" = "configured" ]; then
@@ -30,10 +21,6 @@ has_usb_power() {
 
 exit_if_boot_completed() {
   if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-    if [ ! -s /system_ext/priv-app/MiuiSystemUI/oat/arm64/MiuiSystemUI.odex ]; then
-      logk "compiling com.android.systemui (-m speed) into persistent oat overlay"
-      /system/bin/cmd package compile -m speed com.android.systemui >/dev/null 2>&1 &
-    fi
     logk "sys.boot_completed=1 confirmed; exiting boot-only USB failsafe watchdog so unplugged tablet use never reboots"
     exit 0
   fi
@@ -63,7 +50,9 @@ while true; do
   else
     lost=$((lost + 3))
     if [ $lost -ge 60 ]; then
-      trigger_fastboot "USB stayed unconfigured for ${lost}s before boot completed"
+      # 主机睡眠、切换 USB 功能、慢速首次启动都可能持续供电而没有数据。
+      # 无法据此判定 Android 卡死，更不能强制重启或绕过文件系统卸载。
+      logk "USB unconfigured for ${lost}s before boot completed; leaving boot in progress"
       exit 0
     fi
   fi

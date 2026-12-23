@@ -237,6 +237,11 @@ int open_alsa_pcm(const char *devnode, bool is_capture) {
     struct snd_pcm_sw_params swp;
     memset(&swp, 0, sizeof(swp));
     swp.tstamp_mode = SNDRV_PCM_TSTAMP_ENABLE;
+    if (!is_capture) {
+        // 内核只在 proto >= 2.0.12 时读取 tstamp_type，否则仍返回实时时钟。
+        swp.proto = SNDRV_PCM_VERSION;
+        swp.tstamp_type = SNDRV_PCM_TSTAMP_TYPE_MONOTONIC;
+    }
     swp.period_step = 1;
     swp.avail_min = HW_PERIOD_FRAMES;
     swp.start_threshold = is_capture ? 1 : (HW_PERIOD_FRAMES * 3U);

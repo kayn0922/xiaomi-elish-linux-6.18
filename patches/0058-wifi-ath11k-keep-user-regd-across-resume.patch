@@ -1,0 +1,43 @@
+Subject: [PATCH] wifi: ath11k: drop firmware default regd overwrite after resume on elish
+
+s2idle 唤醒时 QCA6390 重载固件后会主动上报默认 US 频规事件。
+当用户态此前已通过 COUNTRY 下发过 CN（ab->new_regd 非空）时，
+原判断 `!ab->new_regd[pdev_idx]` 为假，导致默认 US 穿透并覆盖
+ab->new_regd，随后 17ms 后 ath11k_core_resume_default() 再切回 CN，
+引起 Android WifiCountryCode 报 "Country code not consistent! expect US actual CN"
+以及两次 CTRL-EVENT-REGDOM-CHANGE 震荡。
+
+本补丁仅对 xiaomi,elish，在用户态已选定目标国家码且固件重新上报的
+alpha2 与默认出厂码一致、与用户目标码不一致时忽略该过渡事件；
+用户主动切回默认国家码时 ar->alpha2 会先被更新为该国家码，不受影响。
+
+--- a/drivers/net/wireless/ath/ath11k/reg.c
++++ b/drivers/net/wireless/ath/ath11k/reg.c
+@@ -925,13 +925,24 @@
+ 	/* Avoid multiple overwrites to default regd, during core
+ 	 * stop-start after mac registration.
+ 	 */
+-	if (ab->default_regd[pdev_idx] && !ab->new_regd[pdev_idx] &&
++	if (ab->default_regd[pdev_idx] &&
+ 	    !memcmp((char *)ab->default_regd[pdev_idx]->alpha2,
+ 		    (char *)reg_info->alpha2, 2) &&
+ 	    power_type == IEEE80211_REG_UNSET_AP) {
+-		ath11k_reg_reset_info(reg_info);
+-		return 0;
++		struct ath11k *target_ar = ab->pdevs[pdev_idx].ar;
++
++		if (!ab->new_regd[pdev_idx]) {
++			ath11k_reg_reset_info(reg_info);
++			return 0;
++		}
++		/* 唤醒重载固件会重报默认国家码，保留已生效的用户国家码，避免 US->CN 抖动。 */
++		if (of_machine_is_compatible("xiaomi,elish") && target_ar &&
++		    target_ar->regdom_set_by_user && target_ar->alpha2[0] &&
++		    memcmp(target_ar->alpha2, (char *)reg_info->alpha2, 2) != 0) {
++			ath11k_reg_reset_info(reg_info);
++			return 0;
++		}
+ 	}
+ 
+ 	/* Intersect new rules with default regd if a new country setting was
+ 	 * requested, i.e a default regd was already set during initialization

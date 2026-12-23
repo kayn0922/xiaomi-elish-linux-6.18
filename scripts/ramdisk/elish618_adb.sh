@@ -84,7 +84,6 @@ for fwdir in /vendor/firmware /vendor/etc/firmware; do
     ln -sf "$fwdir/novatek_nt36523_k81a_fw02_pen.bin" /dev/elish618_fw/novatek/nt36523-boe.bin
   fi
 done
-ln -sf nt36523-csot.bin /dev/elish618_fw/novatek/nt36523.bin
 
 # 映射高通 ADSP / CDSP / SLPI 分段固件并唤醒远程处理器（电池管理 / GLINK / 传感器）
 if [ -d /vendor/firmware_mnt/image ]; then
@@ -117,7 +116,7 @@ if [ -d /vendor/bt_firmware/image ]; then
   done
 fi
 
-# 异步加载主线高通 Venus V4L2 硬件视频编解码模块 (/dev/video32 解码 + /dev/video33 编码)
+# 异步加载主线 Venus。按 video4linux 下的 qcom-venus-decoder / encoder 名称识别，编号由探测顺序决定。
 (
   for vko in v4l2-mem2mem.ko videobuf2-dma-contig.ko venus-core.ko venus-dec.ko venus-enc.ko; do
     if [ -f "/debug_ramdisk/${vko}" ]; then
@@ -179,7 +178,7 @@ ensure_p2p0() {
   fi
 }
 
-# 异步重绑内建 ath11k_pci (0000:01:00.0) 加载 QCA6390 Wi-Fi 固件、原厂 MAC 与 CN 频段，不阻塞早期 USB ADB
+# 地区由 Android 和自管频规的 QCA6390 处理，不在驱动重绑时覆盖国家码。
 (
   echo "reno bbr cubic" > /proc/sys/net/ipv4/tcp_allowed_congestion_control 2>/dev/null || true
   echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
@@ -206,7 +205,6 @@ ensure_p2p0() {
       /system/bin/ip link set dev wlan0 down 2>/dev/null || true
       /system/bin/ip link set dev wlan0 address "$nv_mac" 2>/dev/null || true
     fi
-    run_iw reg set CN || true
     tune_wifi_netdev wlan0
     ensure_p2p0
     touch /dev/wlan 2>/dev/null || true

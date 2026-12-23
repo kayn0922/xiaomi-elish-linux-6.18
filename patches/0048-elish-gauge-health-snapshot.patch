@@ -1,0 +1,62 @@
+Subject: [PATCH] power: bq27xxx: use one validated flags snapshot for health and presence
+
+检查 FLAGS 后再从共享缓存读取会与电量计轮询交错。负 errno 被转换为
+u16 时可能带有 FD 位。只对同一份有效快照解码，不改变任何保护位。
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1838,16 +1838,16 @@
+ static int bq27xxx_battery_read_health(struct bq27xxx_device_info *di,
+-				       union power_supply_propval *val)
++				       union power_supply_propval *val, int flags)
+ {
+ 	int health;
+ 
+ 	/* Unlikely but important to return first */
+-	if (unlikely(bq27xxx_battery_overtemp(di, di->cache.flags)))
++	if (unlikely(bq27xxx_battery_overtemp(di, flags)))
+ 		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+-	else if (unlikely(bq27xxx_battery_undertemp(di, di->cache.flags)))
++	else if (unlikely(bq27xxx_battery_undertemp(di, flags)))
+ 		health = POWER_SUPPLY_HEALTH_COLD;
+-	else if (unlikely(bq27xxx_battery_dead(di, di->cache.flags)))
++	else if (unlikely(bq27xxx_battery_dead(di, flags)))
+ 		health = POWER_SUPPLY_HEALTH_DEAD;
+-	else if (unlikely(bq27xxx_battery_capacity_inaccurate(di, di->cache.flags)))
++	else if (unlikely(bq27xxx_battery_capacity_inaccurate(di, flags)))
+ 		health = POWER_SUPPLY_HEALTH_CALIBRATION_REQUIRED;
+ 	else
+ 		health = POWER_SUPPLY_HEALTH_GOOD;
+@@ -2149,6 +2149,7 @@
+ {
+ 	int ret = 0;
++	int flags;
+ 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+ 
+ 	mutex_lock(&di->lock);
+ 	/* GL56K251 读失败不复用五秒错误缓存；下一次查询重新读取，不代填旧电量。 */
+@@ -2191,10 +2192,12 @@
+ 		mutex_unlock(&di->lock);
+ 		return ret;
+ 	}
++	/* 轮询可在解锁后改写缓存，不能把另一代的负错误码解释成硬件告警位。 */
++	flags = di->cache.flags;
+ 	mutex_unlock(&di->lock);
+ 
+-	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
+-		return di->cache.flags;
++	if (psp != POWER_SUPPLY_PROP_PRESENT && flags < 0)
++		return flags;
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+@@ -2206,3 +2209,3 @@
+ 	case POWER_SUPPLY_PROP_PRESENT:
+-		val->intval = di->cache.flags < 0 ? 0 : 1;
++		val->intval = flags >= 0;
+ 		break;
+@@ -2280,3 +2283,3 @@
+ 	case POWER_SUPPLY_PROP_HEALTH:
+-		ret = bq27xxx_battery_read_health(di, val);
++		ret = bq27xxx_battery_read_health(di, val, flags);
+ 		break;

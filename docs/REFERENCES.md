@@ -23,6 +23,11 @@
   - [`patches/0006-audio-leds-vcm-hall-elish.patch`](../patches/0006-audio-leds-vcm-hall-elish.patch)
   - [`patches/0007-wifi-ath11k-qca6390-android-p2p.patch`](../patches/0007-wifi-ath11k-qca6390-android-p2p.patch)
 
+### 无线频规库（wireless-regdb）
+
+- [kernel.org 2026.09.03 源包](https://cdn.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz)，SHA-256 `b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d`。随包 `LICENSE` 为 ISC 许可，测试包副本为 `WIRELESS-REGDB-LICENSE.txt`。
+- [内核构建脚本](../scripts/build-kernel.sh)内置 `regulatory.db` 和 `regulatory.db.p7s` 供 cfg80211 在启动早期读取，不替换 QCA6390 的原厂 `regdb.bin`，不覆盖无线芯片自管地区。
+
 ---
 
 ## 2. SM8250 Mainline & postmarketOS 社区

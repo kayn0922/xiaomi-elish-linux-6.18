@@ -1,0 +1,35 @@
+Subject: [PATCH] usb: dwc3: disable USB 2.0 gadget LPM on xiaomi,elish for Windows MTP stability
+
+sm8250.dtsi 已通过 snps,dis_enblslpm_quirk 与 snps,dis_u2_susphy_quirk 关闭 USB2 PHY 的 L1
+睡眠能力，但未配置 snps,usb2-gadget-lpm-disable，导致 DWC3 仍置位 DCFG.LPMCap 并上报
+bcdUSB=0x0201 / BOS LPM 能力。Windows 11 xHCI 在切入 mtp,adb 及大文件 GET_OBJECT 传输期间
+主动下发 USB 2.0 LPM L1 令牌，触发 DWC3 EP0 卡死（wait for SETUP phase timed out / 报
+“Windows 无法识别的 USB 设备”）以及 MTP 传输 1 秒后 Operation Canceled (errno=125)。
+对齐 sm8550/sm8650/sm6375 在 elish 设备树及 dwc3/core.c 中关闭 USB 2.0 gadget LPM。
+
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -1261,6 +1261,7 @@
+ &usb_1_dwc3 {
+ 	dr_mode = "otg";
+ 	maximum-speed = "high-speed";
++	snps,usb2-gadget-lpm-disable;
+ 	/* Remove USB3 phy */
+ 	phys = <&usb_1_hsphy>;
+ 	phy-names = "usb2-phy";
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -1759,6 +1759,13 @@
+ 				"snps,usb2-lpm-disable");
+ 	dwc->usb2_gadget_lpm_disable = device_property_read_bool(dev,
+ 				"snps,usb2-gadget-lpm-disable");
++	/*
++	 * elish 为纯 USB 2.0 且 sm8250.dtsi 已禁用 PHY L1 睡眠（dis_enblslpm/dis_u2_susphy），
++	 * 必须关闭 gadget 侧 USB 2.0 LPM，避免 Windows xHCI 下发 L1 令牌导致 EP0 超时及 MTP 传文件断链；
++	 * 此处补齐机型兜底，确保仅 fastboot boot 临时引导沿用旧 vendor_boot DTB 时同样生效。
++	 */
++	if (of_machine_is_compatible("xiaomi,elish"))
++		dwc->usb2_gadget_lpm_disable = true;
+ 	device_property_read_u8(dev, "snps,rx-thr-num-pkt",
+ 				&rx_thr_num_pkt);
+ 	device_property_read_u8(dev, "snps,rx-max-burst",

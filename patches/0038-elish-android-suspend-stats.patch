@@ -1,0 +1,37 @@
+Subject: [PATCH] elish: expose measured suspend durations and wake IRQ to Android
+
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -33,6 +33,7 @@
+ #include <linux/fs.h>
+ 
+ #include "power.h"
++#include "elish_wakeup.h"
+ 
+ const char * const pm_labels[] = {
+ 	[PM_SUSPEND_TO_IDLE] = "freeze",
+@@ -568,6 +569,7 @@
+  */
+ static int enter_state(suspend_state_t state)
+ {
++	ktime_t start, sleep_offset;
+ 	int error;
+ 
+ 	trace_suspend_resume(TPS("suspend_enter"), state, true);
+@@ -595,6 +597,8 @@
+ 
+ 	pm_pr_dbg("Preparing system for sleep (%s)\n", mem_sleep_labels[state]);
+ 	pm_suspend_clear_flags();
++	start = ktime_get();
++	sleep_offset = ktime_mono_to_any(0, TK_OFFS_BOOT);
+ 	error = suspend_prepare(state);
+ 	if (error)
+ 		goto Unlock;
+@@ -611,6 +615,7 @@
+ 	pm_pr_dbg("Finishing wakeup.\n");
+ 	suspend_finish();
+  Unlock:
++	elish_record_suspend(start, sleep_offset, error);
+ 	mutex_unlock(&system_transition_mutex);
+ 	return error;
+ }

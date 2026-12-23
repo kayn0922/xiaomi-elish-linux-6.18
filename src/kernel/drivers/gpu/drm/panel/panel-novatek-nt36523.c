@@ -25,6 +25,75 @@
 
 #define DSI_NUM_MIN 1
 
+#if IS_BUILTIN(CONFIG_DRM_PANEL_NOVATEK_NT36523) && IS_ENABLED(CONFIG_OF_DYNAMIC)
+/* K81A 的 ABL 将原厂面板名写进命令行，冒号后是可选的显示参数。
+ * 只认原厂两个完整名称；dtbo_idx、指纹厂商和机型后缀都不能区分面板。
+ */
+enum elish_panel_id { ELISH_UNKNOWN, ELISH_CSOT, ELISH_BOE };
+static enum elish_panel_id elish_panel __initdata;
+
+static int __init elish_display_arg(char *value)
+{
+	const char *csot = "qcom,mdss_dsi_k81_42_02_0a_dual_cphy_video";
+	const char *boe = "qcom,mdss_dsi_k81_35_02_0b_dual_cphy_video";
+	size_t len = strcspn(value, ":");
+
+	if (len == strlen(csot) && !strncmp(value, csot, len))
+		elish_panel = ELISH_CSOT;
+	else if (len == strlen(boe) && !strncmp(value, boe, len))
+		elish_panel = ELISH_BOE;
+	return 1;
+}
+__setup("msm_drm.dsi_display0=", elish_display_arg);
+
+/* 在 OF 枚举前一次性设置屏幕、触控和原来两份板级树的 PM8009 状态。
+ * v3 临时引导仍可使用已指定面板的旧树；新树未识别时不盲发初始化指令。
+ */
+static int __init elish_select_display(void)
+{
+	struct device_node *panel, *touch, *node;
+	struct of_changeset changes;
+	bool boe = elish_panel == ELISH_BOE;
+	int ret;
+
+	if (!of_machine_is_compatible("xiaomi,elish"))
+		return 0;
+	panel = of_find_compatible_node(NULL, NULL, "novatek,nt36523");
+	if (!panel)
+		return -ENODEV;
+	if (elish_panel == ELISH_UNKNOWN) {
+		pr_warn("elish: no matching ABL panel, leaving device tree unchanged\n");
+		of_node_put(panel);
+		return 0;
+	}
+	touch = of_find_compatible_node(NULL, NULL, "novatek,NVT-ts-spi");
+	of_changeset_init(&changes);
+	ret = touch ? of_changeset_update_prop_string(&changes, touch, "firmware-name",
+			boe ? "novatek/nt36523-boe.bin" : "novatek/nt36523-csot.bin") : -ENODEV;
+	if (!ret)
+		ret = of_changeset_update_prop_string(&changes, panel, "compatible",
+			boe ? "xiaomi,elish-boe-nt36523" : "xiaomi,elish-csot-nt36523");
+	for_each_compatible_node(node, NULL, "qcom,pm8009") {
+		if (!ret)
+			ret = of_changeset_update_prop_string(&changes, node, "status",
+							      boe ? "okay" : "disabled");
+	}
+	node = of_find_compatible_node(NULL, NULL, "qcom,pm8009-rpmh-regulators");
+	if (!ret && node)
+		ret = of_changeset_update_prop_string(&changes, node, "status",
+						      boe ? "okay" : "disabled");
+	if (!ret)
+		ret = of_changeset_apply(&changes);
+	of_changeset_destroy(&changes);
+	of_node_put(node);
+	of_node_put(touch);
+	of_node_put(panel);
+	pr_info("elish: ABL panel %s, board configuration: %d\n", boe ? "BOE" : "CSOT", ret);
+	return ret;
+}
+postcore_initcall(elish_select_display);
+#endif
+
 struct panel_info {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi[2];

@@ -1,0 +1,271 @@
+Subject: [PATCH] power: elish: restore stock 4.45V non-FFC float voltage, 4.40V recharge, and JEITA thermal limits on PM8150B SMB5
+
+Linux 6.18 主线未启用高通 qpnp-smb5 主充驱动，PM8150B SMB5 保持上电默认
+0x1070=0x50 (4.40V) 与复充阈值 0x107e:0x107f=0x544a (4.20V)，导致双电芯
+充至 4.389V / 97-98% 即进入 TERMINATE_CHARGE 停充且整晚无法补满至 100%。
+
+本补丁严格对齐原厂 elish DTBO (qcom,non-fcc-fv-max-uv=4450000,
+qcom,auto-recharge-vbat-mv=4400, enuma_batterydata qcom,k81 JEITA)：
+1. 通过 pm8150b-typec 父设备获取 PM8150B SPMI regmap，在遥测有效时设置
+   非 FFC 4.45V (0x55) 浮充上限与 4.40V (0x584e) 复充阈值（绝不用 FFC 4.50V）；
+2. 保留硬件 JEITA (0x1090) 兜底，同时按双电芯 bq27z561 实时高/低温执行
+   完整 JEITA 温控（<=-10C/>=58C 停充，48..58C 降压 4.10V 并防过压滞回，
+   -10..0C 限流 800mA）；
+3. 当电芯因旧 4.40V 阈值已停充且电压 <4.41V 时，单次翻转 0x1042 触发续充至满。
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <linux/device/class.h>
++#include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
+@@ -25,6 +26,7 @@
+ #include <linux/pm.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
++#include <linux/regmap.h>
+ #include <linux/workqueue.h>
+ 
+ /* BQ25970 / SC8551 寄存器定义 */
+@@ -74,6 +76,35 @@
+ #define ELISH_CP_IDLE_POLL_MS		3000
+ #define ELISH_CP_PPS_KEEPALIVE_MS	6000
+ 
++/*
++ * PM8150B SMB5 主充寄存器与安全边界（严格对齐原厂 elish DTBO）：
++ * - qcom,non-fcc-fv-max-uv = 4450000 (0x55)，绝不使用 FFC 4.50V 超规加压；
++ * - qcom,auto-recharge-vbat-mv = 4400 (0x584e)，解决停充后跌到 4.20V 才复充的问题；
++ * - enuma_batterydata JEITA 温区：<=-10C / >=58C 停充，48..58C 降压 4.10V，-10..0C 限流 800mA。
++ */
++#define ELISH_SMB5_CHGR_STATUS_1_REG	0x1006
++#define ELISH_SMB5_CHGR_STATUS_MASK	0x07
++#define ELISH_SMB5_CHGR_TERMINATE	5
++#define ELISH_SMB5_CHGR_EN_CMD_REG	0x1042
++#define ELISH_SMB5_CHGR_EN_BIT		BIT(0)
++#define ELISH_SMB5_CHGR_FCC_CFG_REG	0x1061	/* 50 mA/step */
++#define ELISH_SMB5_CHGR_FV_CFG_REG	0x1070	/* 3600 mV + val * 10 mV */
++#define ELISH_SMB5_CHGR_RCHG_MSB_REG	0x107e	/* VBAT_TO_VRAW_ADC(mv) 大端 */
++#define ELISH_SMB5_CHGR_RCHG_LSB_REG	0x107f
++#define ELISH_SMB5_FV_4450MV_REG	0x55
++#define ELISH_SMB5_FV_4100MV_REG	0x32
++#define ELISH_SMB5_FCC_1500MA_REG	0x1e
++#define ELISH_SMB5_FCC_800MA_REG	0x10
++#define ELISH_SMB5_RCHG_4400MV_MSB	0x58	/* 4400 * 1e6 / 194637 = 22606 = 0x584e */
++#define ELISH_SMB5_RCHG_4400MV_LSB	0x4e
++#define ELISH_JEITA_TOO_COLD_DECIC	(-100)
++#define ELISH_JEITA_COLD_DECIC		0
++#define ELISH_JEITA_WARM_DECIC		480
++#define ELISH_JEITA_TOO_HOT_DECIC	580
++#define ELISH_JEITA_WARM_STOP_MV	4100
++#define ELISH_JEITA_WARM_RESUME_MV	4050
++#define ELISH_SMB5_RETRIG_MAX_MV	4410
++
+ static bool fast_charge_enable = true;
+ module_param(fast_charge_enable, bool, 0644);
+ MODULE_PARM_DESC(fast_charge_enable, "Enable dual SC8551/BQ25970 + USB-PD PPS 67W fast charging");
+@@ -124,6 +155,9 @@
+ 	int req_ma;
+ 	int low_curr_cnt;
+ 	unsigned long last_pps_req_jiffies;
++	struct regmap *smb5_regmap;
++	bool smb5_warm_paused;
++	bool smb5_retrig_done;
+ };
+ 
+ static void elish_emit_qc_uevent(struct elish_cp_mon *cp);
+@@ -238,18 +272,19 @@
+ 	return power_supply_get_by_name("tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
+ }
+ 
+-static int read_dual_battery_mv_and_temp(int *vbat_mv, int *tbat_decic)
++static int read_dual_battery_raw(int *vbat_min_mv, int *vbat_max_mv,
++				 int *tbat_min_decic, int *tbat_max_decic)
+ {
+ 	static const char * const cells[] = { "bq27z561-0", "bq27z561-1" };
++	int vmin = INT_MAX, vmax = 0;
++	int tmin = INT_MAX, tmax = INT_MIN;
+ 	unsigned int index;
+ 
+ 	/* 两路温度均参与保护。不能把丢失的遥测当成 25°C 或只检查较热的一侧。 */
+-	*vbat_mv = 0;
+-	*tbat_decic = 0;
+ 	for (index = 0; index < ARRAY_SIZE(cells); index++) {
+ 		struct power_supply *cell = power_supply_get_by_name(cells[index]);
+ 		union power_supply_propval voltage, temp;
+-		int ret;
++		int ret, mv;
+ 
+ 		if (!cell)
+ 			return -ENODEV;
+@@ -259,12 +294,126 @@
+ 		power_supply_put(cell);
+ 		if (ret)
+ 			return ret;
+-		if (temp.intval < ELISH_CP_TBAT_MIN_DECIC || voltage.intval < ELISH_CP_VBAT_MIN_MV * 1000)
++		mv = voltage.intval / 1000;
++		if (mv < 2500 || mv > 5000 || temp.intval < -400 || temp.intval > 1000)
+ 			return -ERANGE;
+-		*vbat_mv = max(*vbat_mv, voltage.intval / 1000);
+-		*tbat_decic = max(*tbat_decic, temp.intval);
++		vmin = min(vmin, mv);
++		vmax = max(vmax, mv);
++		tmin = min(tmin, temp.intval);
++		tmax = max(tmax, temp.intval);
+ 	}
++	*vbat_min_mv = vmin;
++	*vbat_max_mv = vmax;
++	*tbat_min_decic = tmin;
++	*tbat_max_decic = tmax;
+ 	return 0;
++}
++
++static int read_dual_battery_mv_and_temp(int *vbat_mv, int *tbat_decic)
++{
++	int vmin, vmax, tmin, tmax;
++	int ret = read_dual_battery_raw(&vmin, &vmax, &tmin, &tmax);
++
++	if (ret)
++		return ret;
++	if (tmin < ELISH_CP_TBAT_MIN_DECIC || vmin < ELISH_CP_VBAT_MIN_MV)
++		return -ERANGE;
++	*vbat_mv = vmax;
++	*tbat_decic = tmax;
++	return 0;
++}
++
++static int elish_smb5_update_reg(struct regmap *map, unsigned int reg,
++				 unsigned int mask, unsigned int val, bool *changed)
++{
++	unsigned int cur = 0, next;
++	int ret = regmap_read(map, reg, &cur);
++
++	if (ret)
++		return ret;
++	next = (cur & ~mask) | (val & mask);
++	if (next == cur)
++		return 0;
++	ret = regmap_write(map, reg, next);
++	if (!ret && changed)
++		*changed = true;
++	return ret;
++}
++
++static void elish_smb5_sync_jeita(struct elish_cp_mon *cp, struct power_supply *tcpm,
++				  bool usb_online, int vbat_max_mv,
++				  int tbat_min, int tbat_max)
++{
++	unsigned int fv_reg, fcc_reg, st = 0;
++	bool chg_en, changed = false;
++
++	if (!cp->smb5_regmap && tcpm && tcpm->dev.parent && tcpm->dev.parent->parent)
++		cp->smb5_regmap = dev_get_regmap(tcpm->dev.parent->parent, NULL);
++	if (!cp->smb5_regmap)
++		return;
++
++	if (tbat_min <= ELISH_JEITA_TOO_COLD_DECIC ||
++	    tbat_max >= ELISH_JEITA_TOO_HOT_DECIC) {
++		fv_reg = ELISH_SMB5_FV_4100MV_REG;
++		fcc_reg = ELISH_SMB5_FCC_800MA_REG;
++		chg_en = false;
++		cp->smb5_warm_paused = false;
++	} else if (tbat_max > ELISH_JEITA_WARM_DECIC) {
++		fv_reg = ELISH_SMB5_FV_4100MV_REG;
++		fcc_reg = ELISH_SMB5_FCC_1500MA_REG;
++		if (vbat_max_mv > ELISH_JEITA_WARM_STOP_MV)
++			cp->smb5_warm_paused = true;
++		else if (vbat_max_mv <= ELISH_JEITA_WARM_RESUME_MV)
++			cp->smb5_warm_paused = false;
++		chg_en = !cp->smb5_warm_paused;
++	} else if (tbat_min <= ELISH_JEITA_COLD_DECIC) {
++		fv_reg = ELISH_SMB5_FV_4450MV_REG;
++		fcc_reg = ELISH_SMB5_FCC_800MA_REG;
++		chg_en = true;
++		cp->smb5_warm_paused = false;
++	} else {
++		fv_reg = ELISH_SMB5_FV_4450MV_REG;
++		fcc_reg = ELISH_SMB5_FCC_1500MA_REG;
++		chg_en = true;
++		cp->smb5_warm_paused = false;
++	}
++
++	/* 保留 PM8150B 硬件 JEITA (0x1090) 兜底，仅同步原厂浮充/复充/限流/启停寄存器。 */
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_RCHG_MSB_REG,
++				    0xff, ELISH_SMB5_RCHG_4400MV_MSB, &changed);
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_RCHG_LSB_REG,
++				    0xff, ELISH_SMB5_RCHG_4400MV_LSB, &changed);
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_FV_CFG_REG,
++				    0x7f, fv_reg, &changed);
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_FCC_CFG_REG,
++				    0x7f, fcc_reg, &changed);
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_EN_CMD_REG,
++				    ELISH_SMB5_CHGR_EN_BIT,
++				    chg_en ? ELISH_SMB5_CHGR_EN_BIT : 0, &changed);
++	if (changed)
++		dev_info(&cp->client->dev,
++			 "SMB5 JEITA sync: fv=0x%02x fcc=0x%02x en=%d vbat=%dmV t=[%d,%d]dC\n",
++			 fv_reg, fcc_reg, chg_en, vbat_max_mv, tbat_min, tbat_max);
++
++	if (!usb_online || !chg_en || fv_reg != ELISH_SMB5_FV_4450MV_REG) {
++		cp->smb5_retrig_done = false;
++		return;
++	}
++
++	/* 若电芯已在 4.40V 提前进入 TERMINATE_CHARGE，抬高浮充后翻转一次使能位即可续充至满。 */
++	if (!cp->smb5_retrig_done && vbat_max_mv < ELISH_SMB5_RETRIG_MAX_MV &&
++	    regmap_read(cp->smb5_regmap, ELISH_SMB5_CHGR_STATUS_1_REG, &st) == 0 &&
++	    (st & ELISH_SMB5_CHGR_STATUS_MASK) == ELISH_SMB5_CHGR_TERMINATE) {
++		if (regmap_write(cp->smb5_regmap, ELISH_SMB5_CHGR_EN_CMD_REG, 0) == 0) {
++			msleep(20);
++			(void)regmap_write(cp->smb5_regmap, ELISH_SMB5_CHGR_EN_CMD_REG,
++					   ELISH_SMB5_CHGR_EN_BIT);
++			cp->smb5_retrig_done = true;
++			dev_info(&cp->client->dev,
++				 "SMB5 re-triggered charge after 4.45V FV raise (vbat=%dmV)\n",
++				 vbat_max_mv);
++		}
++	}
+ }
+ 
+ static void elish_cp_set_pps_awake(struct elish_cp_mon *cp, bool awake)
+@@ -305,6 +454,7 @@
+ 	struct power_supply *tcpm = find_tcpm_psy();
+ 	union power_supply_propval online = {}, vmax = {}, cmax = {}, setv = {};
+ 	int vbat_mv = 0, tbat = 250, target_mv, target_ma, max_ma;
++	int vbat_min_mv = 0, tbat_min = 250;
+ 	s16 ibus_m, ibus_s;
+ 	int total_ibus;
+ 	unsigned long next_ms = ELISH_CP_IDLE_POLL_MS;
+@@ -317,6 +467,16 @@
+ 			elish_cp_stop_pps(cp, NULL, "lost TCPM");
+ 		goto out_resched;
+ 	}
++	/* 读取失败要停止直充，但不是用户拔线，不能触发下一轮插入动画。 */
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) < 0) {
++		elish_cp_stop_pps(cp, tcpm, "TCPM status unavailable");
++		goto out_put;
++	}
++
++	/* 无论 5V USB 还是快充都持续同步 PM8150B 4.45V 浮充与 JEITA 温控，遥测异常绝不抬压。 */
++	if (read_dual_battery_raw(&vbat_min_mv, &vbat_mv, &tbat_min, &tbat) == 0)
++		elish_smb5_sync_jeita(cp, tcpm, !!online.intval, vbat_mv, tbat_min, tbat);
++
+ 	if (cp->pps_active && !g_bq_slave) {
+ 		elish_cp_stop_pps(cp, tcpm, "lost slave pump");
+ 		goto out_put;
+@@ -324,12 +484,6 @@
+ 
+ 	if (!fast_charge_enable) {
+ 		elish_cp_stop_pps(cp, tcpm, "disabled");
+-		goto out_put;
+-	}
+-
+-	/* 读取失败要停止直充，但不是用户拔线，不能触发下一轮插入动画。 */
+-	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) < 0) {
+-		elish_cp_stop_pps(cp, tcpm, "TCPM status unavailable");
+ 		goto out_put;
+ 	}
+ 	if (!online.intval) {

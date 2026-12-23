@@ -19,8 +19,10 @@
 #ifndef _LINUX_NVT_TOUCH_H
 #define _LINUX_NVT_TOUCH_H
 
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/input.h>
+#include <linux/notifier.h>
 #include <linux/spi/spi.h>
 #include <drm/drm_panel.h>
 #include "nt36xxx_mem_map.h"
@@ -46,13 +48,20 @@ struct nvt_ts_data {
 	struct spi_device *client;
 	struct input_dev *input_dev;
 	struct input_dev *pen_input_dev;
+	struct notifier_block pen_notifier;
+	bool pen_docked;
+	bool usb_charging;
+	struct work_struct charger_work;
 	struct drm_panel_follower display;
 	struct work_struct resume_work;
 	struct mutex lock;
+	struct completion pm_resume_done;
 	enum nvt_mode mode;
 	bool removing;
+	bool pm_suspended;
 	bool pen_support;
 	u8 watchdog_frames;
+	u8 checksum_errors;
 
 	/* Novatek 级联固件下载协议和控制器报告的几何参数。 */
 	const struct nvt_ts_mem_map *mmap;
@@ -86,6 +95,8 @@ void nvt_bld_crc_enable(void);
 void nvt_fw_crc_enable(void);
 void nvt_tx_auto_copy_mode(void);
 int nvt_update_firmware(const char *name);
+void nvt_apply_pen_mode(void);
+void nvt_apply_charger_mode(void);
 int nvt_check_fw_reset_state(RST_COMPLETE_STATE state);
 int nvt_get_fw_info(void);
 int nvt_check_spi_dma_tx_info(void);

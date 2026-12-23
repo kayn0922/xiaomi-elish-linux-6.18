@@ -1,4 +1,4 @@
-Subject: [PATCH] elish: preserve FastRPC listeners and avoid QCA6390 WoW resume
+Subject: [PATCH] elish: preserve FastRPC listeners across suspend freeze
 
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
@@ -24,28 +24,3 @@ Subject: [PATCH] elish: preserve FastRPC listeners and avoid QCA6390 WoW resume
  	} else {
  		err = wait_for_completion_interruptible(&ctx->work);
  	}
---- a/drivers/net/wireless/ath/ath11k/wow.c
-+++ b/drivers/net/wireless/ath/ath11k/wow.c
-@@ -5,6 +5,7 @@
-  */
- 
- #include <linux/delay.h>
-+#include <linux/of.h>
- 
- #include "mac.h"
- 
-@@ -677,6 +678,14 @@
- 	struct ath11k *ar = hw->priv;
- 	int ret;
- 
-+	/* elish 的 QCA6390 在 WoW 恢复时卡在 M3，随后进入 RDDM。
-+	 * 在修改硬件前返回 cfg80211 约定的 1，交由 mac80211 断开连接，
-+	 * 走正常的关机和重新初始化。普通息屏时仍可保持网络连接。
-+	 */
-+	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
-+	    of_machine_is_compatible("xiaomi,elish"))
-+		return 1;
-+
- 	ret = ath11k_mac_wait_tx_complete(ar);
- 	if (ret) {
- 		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);

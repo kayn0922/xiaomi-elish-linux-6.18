@@ -2,16 +2,21 @@
 
 [Project](../README.en.md) · [中文](BUILD.md)
 
-Run the commands from the repository root. For an unpacked K81A FPC package, keep the signed kernel and matching modules together. The build uses JDK 17 or newer, Android SDK 36, Build Tools 36.0.0, Node.js and the device tree compiler tools.
+Run the commands from the repository root. Start from the stock-credential K81A v3 package, the current userspace build and both touch firmware files. Keep the signed kernel and matching modules together. The build uses JDK 17 or newer, Android SDK 36, Build Tools 36.0.0, Node.js and the device tree compiler tools.
 
 ```bash
-PACKAGE_DIR=/path/to/unpacked-release
+PACKAGE_DIR=/path/to/unpacked-v3
+export VOLUME_NAME=elish-6.18.32-v4 ELISH_DIST_DIR="$PWD/build/v4/kernel"
+export ELISH_QTEE_DIR=build/v4/qtee ELISH_FPC=1
+export ELISH_MODULE_SIGNING_KEY=/path/outside/repo/module-signing.pem
+bash scripts/build-kernel.sh
+bash scripts/build-elish-fpc.sh
 bash scripts/build-face.sh
-ELISH_FPC=1 ELISH_KERNEL_IMAGE=dist/Image \
-  node scripts/pack-display.mjs "${PACKAGE_DIR:?}/images" build/display/images
+V4_BOOT_DIR=build/v4/local-candidate/images
+node scripts/pack-display.mjs "${PACKAGE_DIR:?}/images" "$V4_BOOT_DIR"
 ```
 
-Both variants contain the local 2D face service. The MiTEE experiment has a separate boot image. The following instructions cover the base build. They do not create a full fastboot package.
+`ELISH_FPC=1` enables the stock authentication stack for **both** FPC and Goodix. Both boot variants contain the local 2D face service and share one `vendor_boot.img` for CSOT and BOE. Follow the [ODM instructions](BUILD.md#关机充电-odm-与-v4-本地测试包) to rebuild and validate `super.img` before running `go run scripts/packaging/package-v4.go "$PACKAGE_DIR" "${V4_BOOT_DIR:?}" build/v4/images/super.img`. The following legacy template instructions do not create a full v4 package.
 
 ### Prerequisites
 
@@ -38,7 +43,7 @@ Proprietary firmware binaries and stock partition images are excluded from Git. 
 
 ### Step 3: Pack Boot v3 / Vendor Boot v3 / DTBO Images
 
-Choose `csot` (most common) or `boe` matching your display panel:
+Legacy development templates only. The v4 installer does not ask users to select a panel.
 
 ```bash
 export ANDROID_SERIAL="<YOUR_DEVICE_SERIAL>"
@@ -70,12 +75,13 @@ python3 scripts/pack-early-adb-boot.py \
 
 > Back up boot_a, vendor_boot_a and dtbo_a before flashing. Restoring these partitions does not restore super, app data or the previous credentials.
 
-### Flash & Boot Linux 6.18.32 (in Fastboot mode)
+### Temporarily boot v4 on a verified, matching v3 device
 
 ```bash
-# Defaults to csot panel; pass ELISH_PANEL=boe for BOE panels
-ANDROID_SERIAL="<YOUR_DEVICE_SERIAL>" ./scripts/boot-618-safe.sh
+fastboot -s "<YOUR_DEVICE_SERIAL>" boot "${V4_BOOT_DIR:?}/boot.img"
 ```
+
+Reboot to return to the installed system. Temporary boot does not replace `vendor_boot` or `super`. See the [flashing guide](RELEASE.md) before any persistent upgrade. Run `--keep-data` from the original unlocked Android session with USB debugging authorized. The script checks the data profile, credentials services, partition layout and generation before entering Fastboot. `--erase-data` is destructive and is not a fallback for an incompatible upgrade.
 
 ### Restore Stock Linux 4.19 HyperOS 4
 

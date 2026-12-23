@@ -1,0 +1,45 @@
+Subject: [PATCH] usb: dwc3: report failed gadget reconnects and permit retry
+
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -2781,12 +2781,23 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
+ 	 */
+ 	ret = dwc3_core_soft_reset(dwc);
+-	if (ret)
++	if (ret) {
++		dev_err_ratelimited(dwc->dev, "gadget reconnect reset failed: %d\n", ret);
+ 		return ret;
++	}
+ 
+ 	dwc3_event_buffers_setup(dwc);
+-	__dwc3_gadget_start(dwc);
+-	return dwc3_gadget_run_stop(dwc, true);
++	/* EP0 初始化失败时不能继续启动控制器，否则主机看不到有效设备。 */
++	ret = __dwc3_gadget_start(dwc);
++	if (ret)
++		return ret;
++	ret = dwc3_gadget_run_stop(dwc, true);
++	if (ret) {
++		/* 按原顺序撤销 Run/Stop、端点和中断，避免下一次 pullup 跳过连接。 */
++		dwc3_gadget_soft_disconnect(dwc);
++		dev_err_ratelimited(dwc->dev, "gadget reconnect start failed: %d\n", ret);
++	}
++	return ret;
+ }
+ 
+ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ {
+@@ -2815,8 +2826,13 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 	 */
+ 	ret = pm_runtime_get_sync(dwc->dev);
+ 	if (!ret || ret < 0) {
++		/* runtime resume 成功只代表核心恢复，连接失败仍须通知 UDC。 */
++		if (!ret && is_on && !dwc->pullups_connected) {
++			pm_runtime_put(dwc->dev);
++			return -EIO;
++		}
+ 		pm_runtime_put(dwc->dev);
+ 		if (ret < 0)
+ 			pm_runtime_set_suspended(dwc->dev);
+ 		return ret;
+ 	}

@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [线刷说明](RELEASE.md) · [English](BUILD.en.md)
 
-从仓库根目录执行命令。更新现有 K81A FPC 包时，按下文的增量打包步骤操作。初始 boot 模板与完整线刷包的内容不同，单独替换 boot 不会更新 ODM 或 vendor。
+从仓库根目录执行命令。更新现有 K81A v3 包时，按下文的 v4 增量打包步骤操作。初始 boot 模板与完整线刷包的内容不同，单独替换 boot 不会更新 ODM 或 vendor。
 
 ## 1. 环境准备
 
@@ -42,7 +42,9 @@ FAT32 修复位于 [0025](../patches/0025-fat32-verify-fsinfo-free-hint.patch)�
 
 仅重建 QTEE 模块时，在已有对应内核构建卷和 `ELISH_MODULE_SIGNING_KEY` 的环境下执行 `bash scripts/build-elish-qtee.sh`。脚本核对公钥，并用相同的内核 ABI 生成 `dist/qcomtee.ko`。完整内核构建也会生成该模块。
 
-已有线刷包时，解包到独立目录，保留 Magisk 与免 Root 两个 boot。K81A FPC 版先运行 `bash scripts/build-elish-fpc.sh`，同时更新对应的 vendor_boot。编译当前内核和用户态后执行 `ELISH_FPC=1 node scripts/pack-display.mjs <已解包目录>/images build/display/images`。该工具按 newc 记录更新内核、双电量计等模块、启动脚本、显示服务、音频库、设置桥和固件映射，保留原有 ODM、Magisk 选项和两种 ABL 面板树的其余内容。需要 Node.js 和 `dtc`、`fdtoverlay`、`fdtget`、`fdtput`。打包覆盖层与普通设备树共用 `sm8250-xiaomi-elish-hall.dtsi`、`sm8250-xiaomi-elish-audio.dtsi` 和 `sm8250-xiaomi-elish-gpu.dtsi`。CSOT 打包还读取 `dist/dtbs/sm8250-xiaomi-elish-csot.dtb` 中的 PM8009 状态。只临时引导 boot 不更新 ODM、霍尔接线和板级功放参数。
+将 v3 原厂凭据线刷包解到独立目录，保留 Magisk 与免 Root 两个 boot，以及底包的 `vendor_boot.img`。打包需要 Node.js 和 `dtc`、`fdtoverlay`、`fdtget`、`fdtput`。打包覆盖层与普通设备树共用 `sm8250-xiaomi-elish-hall.dtsi`、`sm8250-xiaomi-elish-audio.dtsi` 和 `sm8250-xiaomi-elish-gpu.dtsi`。v4 使用一棵中性面板树；内核按 ABL 传入的面板名设置 compatible、触控固件和 PM8009 状态。`ELISH_FPC=1` 是沿用的原厂认证链开关，不指定模组。
+
+内核构建自动校验 `build/wireless-regdb-2026.09.03.tar.xz`，内置 `regulatory.db` 和签名。可选的 `ELISH_MSM_CACHE_VOLUME` 必须指向同版本、已生成 MSM 头文件的旧卷；脚本以只读方式挂载，核对寄存器定义与 Makefile 后复用。它与写入构建结果的 `VOLUME_NAME` 不能是同一个卷。
 
 ### 重压缩 system_ext
 
@@ -66,22 +68,57 @@ diff -qr --no-dereference source result
 
 ## 4. 打包可刷写的 Boot v3 / Vendor Boot v3 / DTBO 镜像
 
-### 更新 K81A FPC 启动镜像
+### 更新 K81A v4 启动镜像
 
-需有本地内核、已签名模块、原厂 VINTF 清单、已构建的图形和音频组件，以及一份已解包的 K81A FPC 线刷包。使用 JDK 17 以上、Android SDK 36、Build Tools 36.0.0、Node.js 和 dtc。脚本会下载并核对模型和 Android 库的 SHA-256。依赖许可见 [FACE-LICENSES.txt](FACE-LICENSES.txt)。
+需有原厂 VINTF 清单、两份 K81A 触控固件、已构建的图形和音频组件（含更新后的 `build/graphics/elish618_allocator`），以及一份已解包的 K81A v3 线刷包。`scripts/build-userspace.sh` 还会构建 `build/graphics/elish618_thermal` 和 `build/graphics/elish618_wait_wifi`，两种 boot 均需包含它们并有执行权限。使用 JDK 17 以上、Android SDK 36、Build Tools 36.0.0、Node.js 和 dtc。脚本会下载并核对模型和 Android 库的 SHA-256。依赖许可见 [FACE-LICENSES.txt](FACE-LICENSES.txt)。
 
 ```bash
-PACKAGE_DIR=/path/to/unpacked-release
+PACKAGE_DIR=/path/to/unpacked-v3
+V4_BOOT_DIR=build/v4/local-candidate/images
+export VOLUME_NAME=elish-6.18.32-v4 ELISH_DIST_DIR="$PWD/build/v4/kernel"
+export ELISH_QTEE_DIR=build/v4/qtee ELISH_FPC=1
+export ELISH_MODULE_SIGNING_KEY=/path/outside/repo/module-signing.pem
+bash scripts/build-kernel.sh
+bash scripts/build-elish-fpc.sh
 bash scripts/build-face.sh
-ELISH_FPC=1 ELISH_KERNEL_IMAGE=dist/Image \
-  node scripts/pack-display.mjs "${PACKAGE_DIR:?}/images" build/display/images
+node scripts/pack-display.mjs "${PACKAGE_DIR:?}/images" "$V4_BOOT_DIR"
 ```
 
-输出目录中两种 boot 都包含软件 2D 人脸，原厂指纹、密码和独立触控服务保持启用。此命令不会刷写设备。线刷入口位于 [deploy/fastboot](../deploy/fastboot/)。发布时将其中的脚本与 [线刷说明](RELEASE.md)、[人脸组件许可](FACE-LICENSES.txt) 和 Magisk 安装包放在 `images/` 的同级目录，线刷说明命名为 `README.md`。随后为所有文件生成 `SHA256SUMS.txt`，连同顶层目录一起压缩。
+输出为 `boot.img`、`boot_noroot.img` 和共用的 `vendor_boot.img`。两种 boot 都包含软件 2D 人脸，原厂指纹、密码和独立触控服务保持启用。检查内核及外置模块使用同一签名证书，不把私钥放入工程或发布目录。不要混用另一个内核的 `ELISH_KERNEL_IMAGE`。
 
-### 初始镜像与设备树
+### 关机充电 ODM 与 v4 本地测试包
 
-根据面板型号选择 `csot`（华星光电，常见）或 `boe`（京东方）：
+从上述 v3 `super.img` 提取 `odm_a.img` 至 `build/v4/partitions/`。以下命令保留原 ODM 的 EROFS 元数据和应用运行时，只更新 [关机充电 sysfs 标签](../config/odm_sepolicy.cil)。需 Go 1.21+ 和 erofs-utils 的 LZMA 支持。打包还需要 `bsdtar`（macOS 自带，Debian 对应 `libarchive-tools`）读取启动配置和第一阶段 fstab；若 `/data` 或 `/metadata` 仍允许自动格式化则停止。
+
+```bash
+set -eo pipefail
+go build -o build/v4/repack scripts/repack-system-ext.go
+build/v4/repack odm build/v4/partitions/odm_a.img config/odm_sepolicy.cil | \
+  mkfs.erofs --quiet -b4096 -zlzma,level=4 -C262144 --workers=5 -T1230768000 \
+  -U27715b1d-1728-4b32-9d9d-34b0b8afc7ee --tar=f build/v4/partitions/odm-v4.img
+fsck.erofs build/v4/partitions/odm-v4.img
+```
+
+用 `lpdump` 核对底包布局后，在**独立副本**中用新 ODM 替换 `odm_a`，其余六个逻辑分区和空 B 组不变。仅当单段 extent 和镜像大小完全匹配时才可原位替换；否则按原分区表重新合成，不能套用另一份包的偏移。检查 `secilc`、`lpdump`、`img2simg` 与 `simg2img` 往返一致，准备好新的 `build/v4/images/super.img` 后执行：
+
+```bash
+go run scripts/packaging/package-v4.go --check-boot "${V4_BOOT_DIR:?指定已核验的启动镜像目录}"
+go run scripts/packaging/package-v4.go "$PACKAGE_DIR" "${V4_BOOT_DIR:?指定已核验的启动镜像目录}" build/v4/images/super.img
+```
+
+输出 `dist/elish-OS4.0.6.0.XPYCNXM-6.18.32-v4-rc编号-test.tgz` 和终端中的 SHA-256，不刷写、不上传。候选编号取自实际的 `rc编号/images` 目录，例如 `build/v4/rc33/images`，不接受 `rc23-diag` 等诊断目录；同名包或 `.part` 已存在时停止。工具会比较两种实际启动镜像中的代数、数据档案与预检脚本，并核对包名代数。仅从 v3 复用 `dtbo`、`metadata`、两份 vbmeta 和 Magisk 管理器；新启动镜像、新 `super`、[八个入口和只读升级检查](../deploy/fastboot/)、[线刷说明](RELEASE.md) 和许可文件按清单入包。包内 `SHA256SUMS.txt` 按实际字节生成，Windows 脚本为 CRLF，交给平板运行的 `check-upgrade.sh` 和 `diagnose-shutdown.sh` 为 LF。复测与回退见[线刷说明](RELEASE.md)。
+
+发布新代时同步更新 `init.elish618.fpc.rc` 的 `ro.elish618.generation` 与 `check-upgrade.sh` 的 `target_generation`。数据兼容档案独立于版本代数；更换凭据提供方、加密方式或分区布局必须更换档案并评估迁移，不能仅提升代数放行旧数据。对不兼容变更还要撤销无标记旧基线的通路。
+
+当前 `k81a-qti-f2fs-a1` 的来源预检要求 `ro.crypto.state` 为 `unsupported` 或 `unencrypted` 且 `ro.crypto.type` 为空。打包校验读取实际 `vendor_boot` 第一阶段 fstab，要求 `/data` 为 F2FS、`/metadata` 为 ext4，两者均不可带 `formattable`、文件加密或强制加密迁移配置。`inlinecrypt` 是文件系统能力，不能据此判断用户数据已加密。切换档案时要同步评估来源和目标两端检查。
+
+来源还需检查 `vendor.qseecomd`、`elish_keymaster`、`elish_gatekeeper` 的 init PID、`/proc/<pid>/cmdline` 首项和运行状态，不接受已定义的旧软件认证服务。打包时分别核对两份 boot 中的服务声明、启动指令与预检路径。进程启动参数不是密钥来源证明。七个 A 槽分区须按原路径挂载 EROFS，且每个 dm 的唯一底层设备都是物理 `super`。这能拦截额外映射层，不能排除未映射的待处理 OTA；仍须确认无更新待重启或合并。
+
+`pack-display.mjs` 对 v3 两种 boot 内的 Turnip 25.0.3 仅在内存中补齐指针纹理的 BGRA 格式映射，不覆盖底包。驱动 SHA-256 不匹配时停止。更换 Mesa 时应在 `src/vulkan/runtime/vk_android.c` 的 AHB 与 VkFormat 两个转换函数内原生支持 HAL 5 ↔ `VK_FORMAT_B8G8R8A8_UNORM`，不可直接沿用旧偏移或仅替换哈希。除红蓝采样外须验证实际系统指针和 YUV 合成。
+
+### 旧版开发用初始模板（非 v4 线刷入口）
+
+以下仅用于从原厂备份生成旧格式的开发模板，不是 v4 安装步骤。模板中的 `csot` / `boe` 不能替代上一节的运行时识别。
 
 ```bash
 export ANDROID_SERIAL="<你的平板序列号>"
@@ -126,14 +163,23 @@ python3 scripts/build-mslg-odm.py --sources /path/to/odm-sources --out build/odm
 
 ## 刷写与恢复启动分区
 
-> 先核对原机备份。以下两个脚本会写入 A 槽的 boot、vendor_boot 和 dtbo。恢复这三个分区不会还原 super、用户数据或密钥。原厂认证服务和旧软件凭据之间不能直接迁移密码。
+> 先核对原机备份。下面的恢复脚本会写入 A 槽的 boot、vendor_boot 和 dtbo。恢复这三个分区不会还原 super、用户数据或密钥。原厂认证服务和旧软件凭据之间不能直接迁移密码。
 
-### 刷入并启动 Linux 6.18.32（平板进入 Fastboot 模式后执行）
+### 临时验证 v4（仅限已核实的同源 v3）
 
 ```bash
-# 默认刷入 csot 面板镜像；若为京东方屏幕可指定 ELISH_PANEL=boe
-ANDROID_SERIAL="<你的平板序列号>" ./scripts/boot-618-safe.sh
+fastboot -s "<你的平板序列号>" boot "${V4_BOOT_DIR:?指定待测启动镜像目录}/boot.img"
 ```
+
+临时引导不会更新 ODM 或 `vendor_boot`。重启回原系统，不用旧版的 `boot-618-safe.sh` 刷入分厂商镜像。持久升级条件、确认参数与风险见[线刷说明](RELEASE.md)。
+
+### 设置启动与滚动送显测量
+
+仅限已解锁的 elish 原始分辨率、当前启动未进入过系统挂起。准备真实前台，保持方向不变，执行 `node scripts/measure-settings.mjs 设备序列号 home`。首次解锁组约在解锁后 15 秒执行；视频组先确认播放正常，再将 `home` 换成 `douyin` 或 `hongguo`。脚本会打开设置并滑动左栏，不负责解锁、登录或切换媒体音量。
+
+最长帧按窗口列出从 `IntendedVsync` 到 `FrameCompleted` 的各阶段。输入处理前包含错过的垂直同步周期，不能直接等同 CPU 排队；分栏共用帧回调，右栏遍历区间可能含左栏工作；末段包含同步、提交和 GPU 完成等待。需要结合相同单调时钟的调度或日志样本归因。
+
+分别记录启动返回、带输入事件的首次送显、设置及 SystemUI 最长帧、分段送显间隔和实际 MOVE 数。输入依赖本机 MIUIInput 和热返回转场日志；未收到匹配手势、窗口变化或样本不足时不要按通过计算。不同方向、刷新周期和冷热状态应分开比较，注入手势不能替代真实手指测试。
 
 ### 从备份恢复原机的三个启动分区
 

@@ -6,9 +6,16 @@
  * drivers/power/supply/qcom/dual_fuel_gauge_class.c
  */
 #include <linux/i2c.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/regmap.h>
+#include <linux/spmi.h>
+
+#define SMB5_CHARGER_STATUS_1 0x1006
+#define SMB5_CHARGER_STATE GENMASK(2, 0)
+#define SMB5_TERMINATE_CHARGE 5
 
 static struct power_supply *master, *slave, *battery;
 
@@ -33,6 +40,7 @@ static const enum power_supply_property battery_props[] = {
 	POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL, POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_CHARGE_NOW,
@@ -56,10 +64,81 @@ static int read_cells(enum power_supply_property prop, int *a, int *b)
 	return 0;
 }
 
+static int battery_capacity_level(union power_supply_propval *val)
+{
+	union power_supply_propval primary, secondary;
+	int primary_err, secondary_err;
+
+	/* 一侧通信失败或返回 UNKNOWN 时，仍须保留另一侧明确的低电关机信号。 */
+	primary_err = power_supply_get_property(master, POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+						&primary);
+	secondary_err = power_supply_get_property(slave, POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+						  &secondary);
+	if ((!primary_err && primary.intval == POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL) ||
+	    (!secondary_err && secondary.intval == POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL)) {
+		val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		return 0;
+	}
+	if (primary_err || secondary_err)
+		return primary_err ?: secondary_err;
+	val->intval = min(primary.intval, secondary.intval);
+	return 0;
+}
+
+static bool usb_terminated(void)
+{
+	struct device_node *node;
+	struct spmi_device *pmic;
+	struct regmap *map;
+	struct power_supply *usb;
+	union power_supply_propval online;
+	unsigned int state;
+	int first, second, ret;
+
+	/* 原厂 smb5-lib.c 在高电量下区分截止和充电。不能用零电流单独推断满电，
+	 * 也不能将暂停、过温或直充期间的降压路径停用误报为截止。 */
+	if (read_cells(POWER_SUPPLY_PROP_CAPACITY, &first, &second) ||
+	    min(first, second) < 99 || max(first, second) > 100)
+		return false;
+	/* 截止判断仍使用 0x14 平均值，不能因瞬时电流恰好过零而报满。 */
+	if (read_cells(POWER_SUPPLY_PROP_CURRENT_AVG, &first, &second) || first || second)
+		return false;
+	if (read_cells(POWER_SUPPLY_PROP_HEALTH, &first, &second) ||
+	    first != POWER_SUPPLY_HEALTH_GOOD || second != POWER_SUPPLY_HEALTH_GOOD)
+		return false;
+	if (read_cells(POWER_SUPPLY_PROP_TEMP, &first, &second) ||
+	    min(first, second) <= 150 || max(first, second) >= 400)
+		return false;
+
+	/* usb 节点将固定供电和 PPS 都折为 1，直接查 TCPM 排除 PPS 直充。 */
+	usb = power_supply_get_by_name("tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
+	if (!usb)
+		return false;
+	ret = power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &online);
+	power_supply_put(usb);
+	if (ret || online.intval != 1)
+		return false;
+
+	node = of_find_compatible_node(NULL, NULL, "qcom,pm8150b");
+	if (!node)
+		return false;
+	pmic = spmi_find_device_by_of_node(node);
+	of_node_put(node);
+	if (!pmic)
+		return false;
+	map = dev_get_regmap(&pmic->dev, NULL);
+	ret = map ? regmap_read(map, SMB5_CHARGER_STATUS_1, &state) : -ENODEV;
+	spmi_device_put(pmic);
+	return !ret && (state & SMB5_CHARGER_STATE) == SMB5_TERMINATE_CHARGE;
+}
+
 static int battery_get(struct power_supply *psy, enum power_supply_property prop,
 		       union power_supply_propval *val)
 {
 	int a, b, full_a, full_b, weight, ret;
+
+	if (prop == POWER_SUPPLY_PROP_CAPACITY_LEVEL)
+		return battery_capacity_level(val);
 
 	/* bq27xxx 的剩余电量为 charge_now，与 Android charge_counter 同为 µAh。 */
 	if (prop == POWER_SUPPLY_PROP_CHARGE_COUNTER)
@@ -73,6 +152,7 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		val->intval = a + b;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
@@ -82,7 +162,8 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 			return ret;
 		if (full_a <= 0 || full_b <= 0)
 			return -ENODATA;
-		weight = full_a * 100 / (full_a + full_b);
+		/* 电量计容量为 16 位 mAh，换为 µAh 后不能再用 int 乘 100。 */
+		weight = div_u64((u64)full_a * 100, full_a + full_b);
 		val->intval = DIV_ROUND_CLOSEST(weight * a + (100 - weight) * b, 100);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
@@ -93,12 +174,13 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 		val->intval = max(a, b);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
-	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
 		val->intval = min(a, b);
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		/* 一颗充满时仍按另一颗的充放电状态上报。 */
 		val->intval = a == POWER_SUPPLY_STATUS_FULL ? b : a;
+		if (val->intval == POWER_SUPPLY_STATUS_CHARGING && usb_terminated())
+			val->intval = POWER_SUPPLY_STATUS_FULL;
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
 		val->intval = a == POWER_SUPPLY_HEALTH_GOOD ? b : a;

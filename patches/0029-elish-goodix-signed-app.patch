@@ -1,0 +1,72 @@
+Subject: [PATCH] firmware: qcom: pin the K81A Goodix signed application
+
+只增加 V816.0.2.0.TKYCNXM 的 gfenu.mdt + b00..b07。保留原有
+fpcenu、cardapp 编号和安全端验签，禁止两套指纹应用同时占有 SPI。
+
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -158,3 +158,3 @@
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+-enum elish_app { ELISH_FPC, ELISH_CARD, ELISH_APP_COUNT };
++enum elish_app { ELISH_FPC, ELISH_CARD, ELISH_GOODIX, ELISH_APP_COUNT };
+ int qcom_scm_elish_start(enum elish_app app, const void *data, size_t len, u32 *app_id);
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2025,8 +2025,18 @@
+  * K81A 原厂 QSEECom 使用 MDT + b00..b07 的连续布局。
+- * 仅接受原机 fpcenu 和 cardapp 签名镜像，不接收物理地址、
++ * 仅接受表中的原机签名镜像，不接收物理地址、
+  * 应用 ID 或 SCM 命令的接口。指纹传感器识别和认证仍由原厂客户端负责。
+  */
+ static DEFINE_MUTEX(elish_app_lock);
+ static u32 elish_app_ids[ELISH_APP_COUNT];
+ 
++static const struct {
++	const char *name;
++	u32 length;
++	u32 mdt;
++} elish_images[ELISH_APP_COUNT] = {
++	[ELISH_FPC] = { "fpcenu", 2548610, 7464 },
++	[ELISH_CARD] = { "cardapp", 59655, 7260 },
++	[ELISH_GOODIX] = { "gfenu", 4993345, 7260 },
++};
++
+ static int elish_app_image(enum elish_app app, const void *image, size_t size)
+@@ -2045,7 +2055,17 @@
+ 		0x9b, 0x48, 0x17, 0x97, 0x98, 0x02, 0x42, 0xe4,
+ 	};
++	static const u8 goodix[SHA256_DIGEST_SIZE] = {
++		0x5e, 0x8a, 0xd2, 0x49, 0xdf, 0xd2, 0x1c, 0xc0,
++		0x5d, 0xaa, 0x60, 0x80, 0x2e, 0xcb, 0x9e, 0x08,
++		0xdd, 0x68, 0x9a, 0x2d, 0x46, 0x5f, 0x4e, 0xba,
++		0x96, 0xdf, 0xde, 0x7b, 0xc4, 0x5b, 0x12, 0x9c,
++	};
++	static const u8 *const expected[ELISH_APP_COUNT] = {
++		[ELISH_FPC] = fpc, [ELISH_CARD] = card, [ELISH_GOODIX] = goodix,
++	};
+ 	u8 digest[SHA256_DIGEST_SIZE];
++
+ 	sha256(image, size, digest);
+-	return memcmp(digest, app == ELISH_FPC ? fpc : card, sizeof(digest)) ? -EKEYREJECTED : 0;
++	return memcmp(digest, expected[app], sizeof(digest)) ? -EKEYREJECTED : 0;
+ }
+ 
+@@ -2088,8 +2108,9 @@
+-	if ((unsigned int)app >= ELISH_APP_COUNT ||
+-	    len != (app == ELISH_FPC ? 2548610 : 59655))
++	if ((unsigned int)app >= ELISH_APP_COUNT || len != elish_images[app].length)
+ 		return -EBADMSG;
+ 	guard(mutex)(&elish_app_lock);
+-	if (elish_app_ids[app])
++	if (elish_app_ids[app] ||
++	    (app == ELISH_FPC && elish_app_ids[ELISH_GOODIX]) ||
++	    (app == ELISH_GOODIX && elish_app_ids[ELISH_FPC]))
+ 		return -EBUSY;
+-	ret = qcom_scm_qseecom_app_get_id(app == ELISH_FPC ? "fpcenu" : "cardapp", &id);
++	ret = qcom_scm_qseecom_app_get_id(elish_images[app].name, &id);
+ 	if (ret != -ENOENT) {
+@@ -2106,3 +2127,3 @@
+ 	if (!ret) {
+-		desc.args[0] = app == ELISH_FPC ? 7464 : 7260; /* 该签名镜像的 MDT 长度 */
++		desc.args[0] = elish_images[app].mdt;
+ 		desc.args[1] = len;

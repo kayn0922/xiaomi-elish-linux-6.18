@@ -20,6 +20,7 @@
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/power_supply.h>
 #include <linux/unaligned.h>
 #include <drm/nt36523.h>
 
@@ -328,6 +329,12 @@ info_retry:
 
 #define NVT_POINTS 65
 #define NVT_PEN 14
+/*
+ * K81A 的 WGP 手写笔原始坐标为手指坐标的 8 倍（12800x20480），
+ * 沿用 2 倍上限（3199x5119）会把大部分笔迹压缩到右下角。
+ */
+#define NVT_PEN_MAX_X (TOUCH_DEFAULT_MAX_WIDTH * 8 - 1)
+#define NVT_PEN_MAX_Y (TOUCH_DEFAULT_MAX_HEIGHT * 8 - 1)
 
 static void nvt_pen(const u8 *pen)
 {
@@ -338,21 +345,95 @@ static void nvt_pen(const u8 *pen)
 	if (!input || (pen && pen[0] != 1 && pen[0] != 0xff))
 		return;
 	present = pen && pen[0] == 1;
-	pressure = present ? get_unaligned_be16(pen + 5) : 0;
-	distance = present ? get_unaligned_be16(pen + 9) : 0;
+	/* 手指帧的校验不覆盖笔数据。按输入设备公布的轴范围上报。 */
+	pressure = present ? min_t(u16, get_unaligned_be16(pen + 5), 4095) : 0;
+	distance = present && get_unaligned_be16(pen + 9);
 	if (present) {
-		input_report_abs(input, ABS_X, min_t(u16, get_unaligned_be16(pen + 1), 3199));
-		input_report_abs(input, ABS_Y, min_t(u16, get_unaligned_be16(pen + 3), 5119));
+		input_report_abs(input, ABS_X, min_t(u16, get_unaligned_be16(pen + 1), NVT_PEN_MAX_X));
+		input_report_abs(input, ABS_Y, min_t(u16, get_unaligned_be16(pen + 3), NVT_PEN_MAX_Y));
 	}
 	input_report_abs(input, ABS_PRESSURE, pressure);
 	input_report_abs(input, ABS_DISTANCE, distance);
-	input_report_abs(input, ABS_TILT_X, present ? (s8)pen[7] : 0);
-	input_report_abs(input, ABS_TILT_Y, present ? (s8)pen[8] : 0);
+	input_report_abs(input, ABS_TILT_X, present ? clamp_t(int, (s8)pen[7], -60, 60) : 0);
+	input_report_abs(input, ABS_TILT_Y, present ? clamp_t(int, (s8)pen[8], -60, 60) : 0);
 	input_report_key(input, BTN_TOUCH, !!pressure);
 	input_report_key(input, BTN_TOOL_PEN, !!pressure || !!distance);
 	input_report_key(input, BTN_STYLUS, present && (pen[11] & 1));
 	input_report_key(input, BTN_STYLUS2, present && (pen[11] & 2));
 	input_sync(input);
+}
+
+/* 原厂 0x7B 的参数为 disable。只切换笔扫描，不改变手指扫描和息屏手势。 */
+void nvt_apply_pen_mode(void)
+{
+	u8 command[] = { EVENT_MAP_HOST_CMD, 0x7b, ts->pen_docked };
+
+	if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD) ||
+	    CTP_SPI_WRITE(ts->client, command, sizeof(command)))
+		dev_warn(&ts->client->dev, "pen mode command failed\n");
+}
+
+/* 原厂充电抗噪模式：0x53 充电中，0x51 离线；下发后切回 EVENT_BUF_ADDR 供 IRQ 直接读取。 */
+void nvt_apply_charger_mode(void)
+{
+	u8 command[] = { EVENT_MAP_HOST_CMD, ts->usb_charging ? 0x53 : 0x51, 0x00 };
+
+	if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD) ||
+	    CTP_SPI_WRITE(ts->client, command, sizeof(command)))
+		dev_warn(&ts->client->dev, "charger mode command failed\n");
+	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+}
+
+static void nvt_charger_work_fn(struct work_struct *work)
+{
+	bool charging = power_supply_is_system_supplied() > 0;
+
+	mutex_lock(&ts->lock);
+	if (!ts->removing && ts->usb_charging != charging) {
+		ts->usb_charging = charging;
+		if (ts->mode == NVT_ACTIVE)
+			nvt_apply_charger_mode();
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static int nvt_pen_changed(struct notifier_block *notifier, unsigned long event, void *data)
+{
+	struct power_supply *supply = data;
+	union power_supply_propval dock;
+
+	if (event != PSY_EVENT_PROP_CHANGED)
+		return NOTIFY_DONE;
+
+	if (!strcmp(supply->desc->name, "usb") ||
+	    !strncmp(supply->desc->name, "tcpm-source-psy", 15)) {
+		/* 使用可冻结队列，避免 s2idle 唤醒早期抢在 spi4 resume 前执行 SPI 传输。 */
+		queue_work(system_freezable_wq, &ts->charger_work);
+		return NOTIFY_OK;
+	}
+
+	if (!ts->pen_support || strcmp(supply->desc->name, "pen-wpc-p9418"))
+		return NOTIFY_DONE;
+
+	/* 霍尔在位与充电成功无关。吸附时立即释放笔尖和侧键，息屏变化留到固件恢复。 */
+	mutex_lock(&ts->lock);
+	if (!ts->removing && !power_supply_get_property(supply, POWER_SUPPLY_PROP_PRESENT, &dock) &&
+	    ts->pen_docked != !!dock.intval) {
+		ts->pen_docked = !!dock.intval;
+		input_report_switch(ts->pen_input_dev, SW_PEN_INSERTED, ts->pen_docked);
+		nvt_pen(NULL);
+		if (ts->mode == NVT_ACTIVE) {
+			nvt_apply_pen_mode();
+			nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		}
+	}
+	mutex_unlock(&ts->lock);
+	return NOTIFY_OK;
+}
+
+static void nvt_stop_pen_notifier(void *data)
+{
+	power_supply_unreg_notifier(data);
 }
 
 static void nvt_points(const u8 *data)
@@ -383,7 +464,8 @@ static void nvt_points(const u8 *data)
 	}
 	input_mt_sync_frame(input);
 	input_sync(input);
-	nvt_pen(data ? data + 66 : NULL);
+	if (!ts->pen_docked)
+		nvt_pen(data ? data + 1 + NVT_POINTS : NULL);
 }
 
 static int nvt_command(u8 command)
@@ -401,14 +483,28 @@ static irqreturn_t nvt_irq(int irq, void *data)
 	bool watchdog = true;
 	int i, ret;
 
+	/*
+	 * s2idle 期间由触摸中断唤醒 CPU 时，spi4 控制器可能尚未完成 resume。
+	 * 先申请短唤醒保护并在锁外等待 PM resume 完成，避免与 nvt_pm_suspend 死锁或丢失边沿。
+	 */
+	if (READ_ONCE(ts->pm_suspended)) {
+		pm_wakeup_event(&ts->client->dev, 1000);
+		if (!wait_for_completion_timeout(&ts->pm_resume_done, msecs_to_jiffies(500))) {
+			dev_warn(&ts->client->dev, "spi resume wait timeout in irq\n");
+			return IRQ_HANDLED;
+		}
+	}
+
 	mutex_lock(&ts->lock);
 	if (ts->mode == NVT_OFF)
 		goto done;
 	if (ts->mode == NVT_GESTURE)
 		pm_wakeup_event(&ts->client->dev, 1000);
 	ret = CTP_SPI_READ(ts->client, packet, 1 + NVT_POINTS + (ts->pen_support ? NVT_PEN : 0));
-	if (ret)
+	if (ret) {
+		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
 		goto done;
+	}
 
 	/* 原厂在手势解析之前判断看门狗、握手帧和 65 字节校验和。 */
 	for (i = 1; i <= 6; i++)
@@ -418,9 +514,20 @@ static irqreturn_t nvt_irq(int irq, void *data)
 			ts->watchdog_frames = 0;
 			dev_err(&ts->client->dev, "firmware watchdog in mode %d\n", ts->mode);
 			if (ts->mode == NVT_ACTIVE) {
+				/* 重载会丢掉抬起帧，不能让应用继续保持拖拽、笔尖或侧键按下。 */
+				nvt_points(NULL);
 				ret = nvt_update_firmware(ts->fw_name);
 				if (ret)
 					dev_err(&ts->client->dev, "firmware reload: %d\n", ret);
+			} else if (ts->mode == NVT_GESTURE && !ts->removing) {
+				/* 息屏手势态固件看门狗复位后重载固件并重发 0x13 恢复双击唤醒。 */
+				ret = nvt_update_firmware(ts->fw_name);
+				if (!ret)
+					ret = nvt_command(0x13);
+				if (ret)
+					dev_err(&ts->client->dev, "gesture firmware reload: %d\n", ret);
+				else
+					dev_info(&ts->client->dev, "gesture standby recovered\n");
 			}
 		}
 		goto done;
@@ -432,8 +539,13 @@ static irqreturn_t nvt_irq(int irq, void *data)
 		sum += packet[i];
 	if (sum) {
 		dev_warn_ratelimited(&ts->client->dev, "invalid packet checksum\n");
+		if (++ts->checksum_errors >= 3) {
+			ts->checksum_errors = 0;
+			nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		}
 		goto done;
 	}
+	ts->checksum_errors = 0;
 
 	if (ts->mode == NVT_ACTIVE) {
 		nvt_points(packet);
@@ -463,6 +575,7 @@ static void nvt_resume(struct work_struct *work)
 	ret = nvt_update_firmware(ts->fw_name);
 	if (!ret) {
 		ts->watchdog_frames = 0;
+		ts->checksum_errors = 0;
 		ts->mode = NVT_ACTIVE;
 		enable_irq(ts->client->irq);
 		dev_info(&ts->client->dev, "scan active, pid=%04x fw=%02x\n", ts->nvt_pid, ts->fw_ver);
@@ -488,6 +601,8 @@ static int nvt_panel_disabling(struct drm_panel_follower *f)
 	flush_work(&ts->resume_work);
 	mutex_lock(&ts->lock);
 	if (ts->mode == NVT_ACTIVE && !ts->removing && device_may_wakeup(&ts->client->dev)) {
+		ts->usb_charging = power_supply_is_system_supplied() > 0;
+		nvt_apply_charger_mode();
 		ret = nvt_command(0x13);
 		if (!ret) {
 			ts->mode = NVT_GESTURE;
@@ -565,16 +680,25 @@ static int nvt_register_inputs(struct device *dev)
 	input->name = NVT_PEN_NAME;
 	input->phys = "input/pen";
 	input->id.bustype = BUS_SPI;
+	/*
+	 * 上报小米灵感触控笔 (M80P) 的 VID/PID (0x0022:0x4d80)，使 HyperOS 的
+	 * InputDevice.isXiaomiStylus() 与“手写笔与键盘”设置页正确识别已连接状态。
+	 */
+	input->id.vendor = 0x0022;
+	input->id.product = 0x4d80;
+	dev_info(dev, "WGP pen registered as Xiaomi Smart Pen %04x:%04x\n",
+		 input->id.vendor, input->id.product);
 	__set_bit(INPUT_PROP_DIRECT, input->propbit);
 	input_set_capability(input, EV_KEY, BTN_TOOL_PEN);
 	input_set_capability(input, EV_KEY, BTN_TOUCH);
 	input_set_capability(input, EV_KEY, BTN_STYLUS);
 	input_set_capability(input, EV_KEY, BTN_STYLUS2);
-	/* K81A 的 WGP 笔坐标精度为手指坐标的两倍。 */
-	input_set_abs_params(input, ABS_X, 0, 3199, 0, 0);
-	input_set_abs_params(input, ABS_Y, 0, 5119, 0, 0);
-	input_abs_set_res(input, ABS_X, 3199 / 148);
-	input_abs_set_res(input, ABS_Y, 5119 / 237);
+	input_set_capability(input, EV_SW, SW_PEN_INSERTED);
+	/* K81A 的 WGP 笔坐标精度为手指坐标的 8 倍。 */
+	input_set_abs_params(input, ABS_X, 0, NVT_PEN_MAX_X, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, NVT_PEN_MAX_Y, 0, 0);
+	input_abs_set_res(input, ABS_X, NVT_PEN_MAX_X / 148);
+	input_abs_set_res(input, ABS_Y, NVT_PEN_MAX_Y / 237);
 	input_set_abs_params(input, ABS_PRESSURE, 0, 4095, 0, 0);
 	input_set_abs_params(input, ABS_DISTANCE, 0, 1, 0, 0);
 	input_set_abs_params(input, ABS_TILT_X, -60, 60, 0, 0);
@@ -615,10 +739,32 @@ static int nvt_probe(struct spi_device *spi)
 	if (spi->irq < 0)
 		return spi->irq;
 	mutex_init(&ts->lock);
+	init_completion(&ts->pm_resume_done);
+	complete_all(&ts->pm_resume_done);
 	INIT_WORK(&ts->resume_work, nvt_resume);
+	INIT_WORK(&ts->charger_work, nvt_charger_work_fn);
+	ts->usb_charging = power_supply_is_system_supplied() > 0;
 	ret = nvt_register_inputs(dev);
 	if (ret)
 		return ret;
+	{
+		struct power_supply *supply;
+
+		ts->pen_notifier.notifier_call = nvt_pen_changed;
+		ret = power_supply_reg_notifier(&ts->pen_notifier);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, nvt_stop_pen_notifier, &ts->pen_notifier);
+		if (ret)
+			return ret;
+		if (ts->pen_support) {
+			supply = power_supply_get_by_name("pen-wpc-p9418");
+			if (supply) {
+				nvt_pen_changed(&ts->pen_notifier, PSY_EVENT_PROP_CHANGED, supply);
+				power_supply_put(supply);
+			}
+		}
+	}
 	ret = devm_request_threaded_irq(dev, spi->irq, NULL, nvt_irq,
 			IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN, NVT_SPI_NAME, ts);
 	if (ret)
@@ -645,9 +791,33 @@ static void nvt_remove(struct spi_device *spi)
 	nt36523_disarm_wake(panel);
 	mutex_unlock(&panel->follower_lock);
 	drm_panel_remove_follower(&ts->display);
+	cancel_work_sync(&ts->charger_work);
 	cancel_work_sync(&ts->resume_work);
 	device_init_wakeup(&spi->dev, false);
 }
+
+static int nvt_pm_suspend(struct device *dev)
+{
+	/*
+	 * 先等完已入队的充电通知工作项，再持锁排空正在执行的 SPI 事务，
+	 * 不调用 disable_irq，改用 completion 放行后续唤醒中断，避免 AB-BA 死锁与窗口丢边沿。
+	 */
+	flush_work(&ts->charger_work);
+	mutex_lock(&ts->lock);
+	reinit_completion(&ts->pm_resume_done);
+	WRITE_ONCE(ts->pm_suspended, true);
+	mutex_unlock(&ts->lock);
+	return 0;
+}
+
+static int nvt_pm_resume(struct device *dev)
+{
+	WRITE_ONCE(ts->pm_suspended, false);
+	complete_all(&ts->pm_resume_done);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(nvt_pm_ops, nvt_pm_suspend, nvt_pm_resume);
 
 static const struct spi_device_id nvt_ids[] = { { NVT_SPI_NAME }, {} };
 MODULE_DEVICE_TABLE(spi, nvt_ids);
@@ -658,6 +828,7 @@ static struct spi_driver nvt_driver = {
 	.driver = {
 		.name = NVT_SPI_NAME,
 		.of_match_table = nvt_match,
+		.pm = pm_sleep_ptr(&nvt_pm_ops),
 	},
 	.id_table = nvt_ids,
 	.probe = nvt_probe,

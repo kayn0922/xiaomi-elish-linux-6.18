@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path"
 	"reflect"
 	"time"
@@ -123,10 +124,33 @@ func (im image) walk(name string, nid int, visit func(*tar.Header)) {
 
 func main() {
 	if len(os.Args) != 4 {
-		log.Fatal("用法 repack tar 原镜像 解包目录 | repack verify 原镜像 新镜像")
+		log.Fatal("用法 repack tar 原镜像 解包目录 | repack odm 原镜像 odm_sepolicy.cil | repack verify 原镜像 新镜像")
 	}
 	src := openImage(os.Args[2])
 	switch os.Args[1] {
+	case "odm":
+		// 保留 v3 的 MSLg 和设备元数据，直接流式读取原镜像，不把 Android 标签交给宿主文件系统。
+		policy, err := os.ReadFile(os.Args[3])
+		check(err)
+		const target = "etc/selinux/odm_sepolicy.cil"
+		writer := tar.NewWriter(os.Stdout)
+		src.walk(".", src.root, func(entry *tar.Header) {
+			if entry.Name == target {
+				return
+			}
+			check(writer.WriteHeader(entry))
+			if entry.Typeflag == tar.TypeReg {
+				reader := exec.Command("dump.erofs", "--cat", "--path=/"+entry.Name, os.Args[2])
+				reader.Stdout, reader.Stderr = writer, os.Stderr
+				check(reader.Run())
+			}
+		})
+		check(writer.WriteHeader(&tar.Header{Name: target, Mode: 0644, Typeflag: tar.TypeReg,
+			Size: int64(len(policy)), Format: tar.FormatPAX, ModTime: time.Unix(1230768000, 0),
+			Xattrs: map[string]string{"security.selinux": "u:object_r:sepolicy_file:s0"}}))
+		_, err = writer.Write(policy)
+		check(err)
+		check(writer.Close())
 	case "tar":
 		tw := tar.NewWriter(os.Stdout)
 		src.walk(".", src.root, func(h *tar.Header) {

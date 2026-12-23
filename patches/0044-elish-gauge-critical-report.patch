@@ -1,0 +1,32 @@
+Subject: [PATCH] power: log GL56K251 critical reports without additional I2C reads
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -2166,16 +2166,24 @@
+ 		if (di->cache.flags < 0) {
+ 			ret = di->cache.flags;
+ 		} else {
++			int confirm = 0;
++			const char *result = "skipped";
++
+ 			ret = bq27xxx_battery_capacity_level(di, val);
+ 			if (val->intval == POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL &&
+ 			    di->cache.capacity > 0 && di->cache.capacity <= 100) {
+-				int flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
+-
+-				if (flags >= 0 && !(flags & BQ27Z561_FLAG_FDC)) {
++				confirm = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
++				result = confirm < 0 ? "error" : "asserted";
++				if (confirm >= 0 && !(confirm & BQ27Z561_FLAG_FDC)) {
+ 					dev_info_ratelimited(di->dev, "FD cleared on reread\n");
+ 					val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
+ 				}
+ 			}
++			/* 只记录本次判断已有的读数，不能为诊断等待额外的总线事务。 */
++			if (val->intval == POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL)
++				dev_warn_ratelimited(di->dev,
++					"FD critical cell=%s soc=%d verify=%s err=%d\n",
++					di->name, di->cache.capacity, result, min(confirm, 0));
+ 		}
+ 		mutex_unlock(&di->lock);
+ 		return ret;

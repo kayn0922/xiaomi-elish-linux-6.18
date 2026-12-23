@@ -1,0 +1,102 @@
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -21,4 +21,6 @@
+ #include <linux/mux/consumer.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_mux.h>
+ 
+ #include "wcd-clsh-v2.h"
+@@ -152,4 +154,6 @@
+ 	struct regmap *regmap;
+ 	struct mutex micb_lock;
++	struct mutex typec_lock;
++	bool typec_audio;
+ 	/* mbhc module */
+ 	struct wcd_mbhc *wcd_mbhc;
+@@ -3141,6 +3145,9 @@
+ {
+ 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
+ 
++	mutex_lock(&wcd938x->typec_lock);
++	wcd938x->jack = NULL;
++	mutex_unlock(&wcd938x->typec_lock);
+ 	wcd938x_mbhc_deinit(component);
+ 
+ 	free_irq(wcd938x->aux_pdm_wd_int, wcd938x);
+@@ -3155,12 +3162,44 @@
+ {
+ 	struct wcd938x_priv *wcd = dev_get_drvdata(comp->dev);
++	int ret = 0;
+ 
+-	if (jack)
+-		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+-	else
++	guard(mutex)(&wcd->typec_lock);
++	if (!jack) {
++		wcd->jack = NULL;
+ 		wcd_mbhc_stop(wcd->wcd_mbhc);
++		return 0;
++	}
++	ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
++	if (ret)
++		return ret;
++	wcd->jack = jack;
++	/* 开机已经插入模拟转接头时，TCPM 通知可早于声卡注册。 */
++	if (wcd->typec_audio)
++		return wcd_mbhc_typec_report_plug(wcd->wcd_mbhc);
+ 
+ 	return 0;
+ }
++
++static int wcd938x_typec_set(struct typec_mux_dev *mux,
++			     struct typec_mux_state *state)
++{
++	struct wcd938x_priv *wcd = typec_mux_get_drvdata(mux);
++	bool audio = !state->alt && state->mode == TYPEC_MODE_AUDIO;
++
++	/* 只有 Ra/Ra 模拟配件驱动 MBHC。普通 USB、数字耳机和充电不报插入。 */
++	guard(mutex)(&wcd->typec_lock);
++	if (wcd->typec_audio == audio)
++		return 0;
++	wcd->typec_audio = audio;
++	if (!wcd->jack)
++		return 0;
++	return audio ? wcd_mbhc_typec_report_plug(wcd->wcd_mbhc) :
++		       wcd_mbhc_typec_report_unplug(wcd->wcd_mbhc);
++}
++
++static void wcd938x_typec_release(void *mux)
++{
++	typec_mux_unregister(mux);
++}
+ 
+ static const struct snd_soc_component_driver soc_codec_dev_wcd938x = {
+@@ -3495,4 +3534,5 @@
+ 	dev_set_drvdata(dev, wcd938x);
+ 	mutex_init(&wcd938x->micb_lock);
++	mutex_init(&wcd938x->typec_lock);
+ 	wcd938x->common.dev = dev;
+ 	wcd938x->common.max_bias = 4;
+@@ -3508,4 +3548,21 @@
+ 	wcd938x_reset(wcd938x);
+ 
++	if (device_property_present(dev, "mode-switch")) {
++		struct typec_mux_desc desc = {
++			.fwnode = dev_fwnode(dev),
++			.drvdata = wcd938x,
++			.set = wcd938x_typec_set,
++		};
++		struct typec_mux_dev *mux;
++
++		wcd938x->mbhc_cfg.typec_analog_mux = true;
++		mux = typec_mux_register(dev, &desc);
++		if (IS_ERR(mux))
++			return PTR_ERR(mux);
++		ret = devm_add_action_or_reset(dev, wcd938x_typec_release, mux);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = component_master_add_with_match(dev, &wcd938x_comp_ops, match);
+ 	if (ret)

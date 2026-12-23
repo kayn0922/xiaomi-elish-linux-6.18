@@ -1,0 +1,182 @@
+Subject: [PATCH] power: elish: separate plug events from PPS negotiation
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -122,1 +122,1 @@
+-static void elish_emit_qc_uevent(struct elish_cp_mon *cp, bool force);
++static void elish_emit_qc_uevent(struct elish_cp_mon *cp);
+@@ -204,28 +204,24 @@
+-	struct power_supply *b0 = power_supply_get_by_name("bq27z561-0");
+-	struct power_supply *b1 = power_supply_get_by_name("bq27z561-1");
+-	union power_supply_propval v0 = {}, v1 = {}, t0 = {}, t1 = {};
+-	int vmin = 0, tmax = 250, cnt = 0;
+-
+-	if (b0) {
+-		if (power_supply_get_property(b0, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v0) == 0) {
+-			vmin = v0.intval / 1000;
+-			cnt++;
+-		}
+-		if (power_supply_get_property(b0, POWER_SUPPLY_PROP_TEMP, &t0) == 0)
+-			tmax = t0.intval;
+-		power_supply_put(b0);
+-	}
+-	if (b1) {
+-		if (power_supply_get_property(b1, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v1) == 0) {
+-			int mv1 = v1.intval / 1000;
+-			vmin = cnt ? max(vmin, mv1) : mv1;
+-			cnt++;
+-		}
+-		if (power_supply_get_property(b1, POWER_SUPPLY_PROP_TEMP, &t1) == 0)
+-			tmax = max(tmax, t1.intval);
+-		power_supply_put(b1);
+-	}
+-	if (!cnt)
+-		return -ENODEV;
+-	*vbat_mv = vmin;
+-	*tbat_decic = tmax;
++	static const char * const cells[] = { "bq27z561-0", "bq27z561-1" };
++	unsigned int index;
++
++	/* 两路温度均参与保护。不能把丢失的遥测当成 25°C 或只检查较热的一侧。 */
++	*vbat_mv = 0;
++	*tbat_decic = 0;
++	for (index = 0; index < ARRAY_SIZE(cells); index++) {
++		struct power_supply *cell = power_supply_get_by_name(cells[index]);
++		union power_supply_propval voltage, temp;
++		int ret;
++
++		if (!cell)
++			return -ENODEV;
++		ret = power_supply_get_property(cell, POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
++		if (!ret)
++			ret = power_supply_get_property(cell, POWER_SUPPLY_PROP_TEMP, &temp);
++		power_supply_put(cell);
++		if (ret)
++			return ret;
++		if (temp.intval < ELISH_CP_TBAT_MIN_DECIC || voltage.intval < ELISH_CP_VBAT_MIN_MV * 1000)
++			return -ERANGE;
++		*vbat_mv = max(*vbat_mv, voltage.intval / 1000);
++		*tbat_decic = max(*tbat_decic, temp.intval);
++	}
+@@ -280,6 +276,8 @@
+-		elish_emit_qc_uevent(cp, false);
++		elish_emit_qc_uevent(cp);
+ 		goto out_put;
+ 	}
+ 
+-	if (read_dual_battery_mv_and_temp(&vbat_mv, &tbat) < 0)
++	if (read_dual_battery_mv_and_temp(&vbat_mv, &tbat) < 0) {
++		elish_cp_stop_pps(cp, tcpm, "cell telemetry unavailable or out of range");
+ 		goto out_put;
++	}
+@@ -303,2 +301,1 @@
+-	 * 即使当前电量处于高电压涓流区，也探测一次 APDO 能力以触发小米原生快充弹窗；
+-	 * 若处于涓流/超温区则立刻切回普通 PD、不开启电荷泵。
++	 * 不为显示图标而在涓流或温度不合适时切换供电合同。
+@@ -316,3 +313,3 @@
+-		if (cp->last_vmax_uv < 9000000 && fixed_w < 18) {
++		if (!allow_cp || (cp->last_vmax_uv < 9000000 && fixed_w < 18)) {
+ 			/* 5V 阶段可能仍在等待 PD Source_Capabilities，不锁死 pps_probed */
+-			elish_emit_qc_uevent(cp, false);
++			elish_emit_qc_uevent(cp);
+@@ -336,11 +333,4 @@
+-				cp->detected_pps_w = (pps_w >= 50) ? 67 : (pps_w >= 30 ? pps_w : 33);
++				cp->detected_pps_w = pps_w;
+ 				dev_info(&cp->client->dev,
+ 					 "PPS APDO detected (%dW, vmax=%duV imax=%duA, allow_cp=%d vbat=%dmV)\n",
+ 					 cp->detected_pps_w, vmax.intval, cmax.intval, allow_cp, vbat_mv);
+-				if (!allow_cp) {
+-					/* 涓流/超温区：仅上报快充协议，不开启电荷泵直充 */
+-					setv.intval = 1;
+-					power_supply_set_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &setv);
+-					elish_emit_qc_uevent(cp, true);
+-					goto out_put;
+-				}
+@@ -353,4 +343,6 @@
+-				bq2597x_hw_init_safe(cp);
+-				if (g_bq_slave)
+-					bq2597x_hw_init_safe(g_bq_slave);
+-				elish_emit_qc_uevent(cp, true);
++				if (bq2597x_hw_init_safe(cp) ||
++				    (g_bq_slave && bq2597x_hw_init_safe(g_bq_slave))) {
++					elish_cp_stop_pps(cp, tcpm, "pump init failed");
++					goto out_put;
++				}
++				elish_emit_qc_uevent(cp);
+@@ -372,1 +364,1 @@
+-				elish_emit_qc_uevent(cp, false);
++				elish_emit_qc_uevent(cp);
+@@ -391,2 +383,2 @@
+-	elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &tdie_m);
+-	if (flt_m < 0 || (flt_m & 0x7f) || (flt_s > 0 && (flt_s & 0x7f)) ||
++	if (elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &tdie_m) ||
++	    flt_m < 0 || (flt_m & 0x7f) || flt_s < 0 || (flt_s & 0x7f) ||
+@@ -577,2 +569,2 @@
+-	int max_w = 0, detected_pps_w = 0;
+-	bool pps_active = false;
++	int max_w = 0;
++	bool authenticated = false, pps_active = false;
+@@ -584,4 +576,2 @@
+-	if (g_bq_master) {
+-		pps_active = g_bq_master->pps_active;
+-		detected_pps_w = g_bq_master->detected_pps_w;
+-	}
++	if (g_bq_master)
++		authenticated = READ_ONCE(g_bq_master->mi_pd_auth);
+@@ -594,2 +584,5 @@
+-	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &val))
+-		info->online = val.intval;
++	/* TCPM 的固定 PD (1) 与 PPS (2) 是同一条已连接电源线。 */
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &val)) {
++		info->online = !!val.intval;
++		pps_active = val.intval == 2;
++	}
+@@ -614,26 +607,14 @@
+-	if (pps_active || detected_pps_w > 0 ||
+-	    info->usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS) {
+-		int w = max(detected_pps_w, (max_w >= 50) ? 67 : (max_w >= 30 ? max_w : 33));
+-
+-		info->real_type = "USB_PD";
+-		info->power_w = w;
+-		info->apdo_w = w;
+-		info->pd_verifed = 1;
+-		info->fastchg_mode = 1;
+-		/* HyperOS: 4=QUICK_CHARGE_SUPER (isStrongSuperCharge, 67W Max 金标/超级岛), 2=FLASH */
+-		info->quick_charge_type = (w >= 50) ? 4 : 2;
+-	} else if (info->usb_type == POWER_SUPPLY_USB_TYPE_PD &&
+-		   (vmax_uv >= 9000000 || max_w >= 18)) {
+-		int w = clamp(max_w, 18, 67);
+-
+-		info->real_type = "USB_PD";
+-		info->power_w = w;
+-		info->apdo_w = (w >= 27) ? w : 0;
+-		info->pd_verifed = 1;
+-		info->fastchg_mode = 1;
+-		info->quick_charge_type = (w >= 50) ? 4 : (w >= 27 ? 2 : 1);
+-	} else {
+-		info->real_type = (info->usb_type == POWER_SUPPLY_USB_TYPE_PD)
+-				  ? "USB_PD" : "USB";
++	/* PD_PPS 表示电源支持 APDO，不代表已进入 PPS 或通过小米认证。 */
++	if (info->usb_type != POWER_SUPPLY_USB_TYPE_PD &&
++	    info->usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS) {
++		info->real_type = "USB";
++		return;
+ 	}
++	info->real_type = "USB_PD";
++	info->power_w = max_w;
++	info->apdo_w = pps_active ? max_w : 0;
++	info->pd_verifed = authenticated;
++	info->fastchg_mode = max_w >= 18;
++	if (info->fastchg_mode)
++		info->quick_charge_type = max_w >= 50 ? 4 : (max_w >= 27 ? 2 : 1);
+ }
+@@ -870,1 +851,1 @@
+-static void elish_emit_qc_uevent(struct elish_cp_mon *cp, bool force)
++static void elish_emit_qc_uevent(struct elish_cp_mon *cp)
+@@ -880,2 +861,1 @@
+-	if (!force &&
+-	    info.quick_charge_type == cp->last_qc_type &&
++	if (info.quick_charge_type == cp->last_qc_type &&
+@@ -917,1 +897,1 @@
+-	elish_emit_qc_uevent(cp, false);
++	elish_emit_qc_uevent(cp);

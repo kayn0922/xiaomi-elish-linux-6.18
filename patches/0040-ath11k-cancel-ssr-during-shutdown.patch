@@ -1,0 +1,36 @@
+Subject: [PATCH] wifi: ath11k: cancel SSR work items during PCI shutdown
+Upstream: https://github.com/torvalds/linux/commit/8c79aac429b583301f387374ff37c59be671df87
+
+仅回移功能改动。关机与固件恢复共用 MHI 资源，须先阻止新的恢复排队，
+再在锁外等待已排队的恢复和转储任务退出，最后才关闭设备。
+
+--- a/drivers/net/wireless/ath/ath11k/mhi.c
++++ b/drivers/net/wireless/ath/ath11k/mhi.c
+@@ -282,8 +282,10 @@
+ 			break;
+ 		}
+ 
++		spin_lock_bh(&ab->base_lock);
+ 		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)))
+ 			queue_work(ab->workqueue_aux, &ab->reset_work);
++		spin_unlock_bh(&ab->base_lock);
+ 
+ 		break;
+ 	default:
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -1210,6 +1210,14 @@
+ 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 
+ 	ath11k_pci_set_irq_affinity_hint(ab_pci, NULL);
++
++	spin_lock_bh(&ab->base_lock);
++	set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
++	spin_unlock_bh(&ab->base_lock);
++
++	cancel_work_sync(&ab->reset_work);
++	cancel_work_sync(&ab->dump_work);
++
+ 	ath11k_pci_power_down(ab, false);
+ }
+ 

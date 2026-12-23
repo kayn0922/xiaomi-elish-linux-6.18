@@ -1,0 +1,81 @@
+Subject: [PATCH] power: defer gauge notifications and polling until I2C resumes
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1127,7 +1127,7 @@
+ 
+ 	mutex_lock(&bq27xxx_list_lock);
+ 	list_for_each_entry(di, &bq27xxx_battery_devices, list)
+-		mod_delayed_work(system_percpu_wq, &di->work, 0);
++		mod_delayed_work(system_freezable_wq, &di->work, 0);
+ 	mutex_unlock(&bq27xxx_list_lock);
+ 
+ 	return ret;
+@@ -1950,7 +1950,7 @@
+ 	di->last_update = jiffies;
+ 
+ 	if (!di->removed && poll_interval > 0)
+-		mod_delayed_work(system_percpu_wq, &di->work, poll_interval * HZ);
++		mod_delayed_work(system_freezable_wq, &di->work, poll_interval * HZ);
+ }
+ 
+ void bq27xxx_battery_update(struct bq27xxx_device_info *di)
+@@ -2259,7 +2259,7 @@
+ 	mutex_lock(&bq27xxx_list_lock);
+ 	list_for_each_entry(di, &bq27xxx_battery_devices, list) {
+ 		power_supply_changed(di->bat);
+-		mod_delayed_work(system_percpu_wq, &di->work, HZ / 10);
++		mod_delayed_work(system_freezable_wq, &di->work, HZ / 10);
+ 	}
+ 	mutex_unlock(&bq27xxx_list_lock);
+ }
+@@ -2273,7 +2273,10 @@
+ 	(void)nb;
++	/* 查询整机供电会跨总线访问电荷泵。恢复早期霍尔中断可先于
++	 * GENI 的 runtime PM，通知和轮询须在设备全部恢复后再读。
++	 */
+ 	if (event == PSY_EVENT_PROP_CHANGED && psy &&
+ 	    psy->desc && psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+-		schedule_work(&bq27xxx_psy_notify_work);
++		queue_work(system_freezable_wq, &bq27xxx_psy_notify_work);
+ 	return NOTIFY_OK;
+ }
+ static struct notifier_block bq27xxx_psy_nb = { .notifier_call = bq27xxx_psy_nb_cb };
+@@ -2289,7 +2292,7 @@
+ 		power_supply_changed(psy);
+ 
+ 	/* 100ms 后再拉一次 I2C 刷新电流/电压 */
+-	mod_delayed_work(system_percpu_wq, &di->work, HZ / 10);
++	mod_delayed_work(system_freezable_wq, &di->work, HZ / 10);
+ }
+ 
+ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
+@@ -2338,7 +2341,7 @@
+ 	mutex_unlock(&bq27xxx_list_lock);
+ 
+ 	if (poll_interval > 0)
+-		mod_delayed_work(system_percpu_wq, &di->work, 2 * HZ);
++		mod_delayed_work(system_freezable_wq, &di->work, 2 * HZ);
+ 
+ 	return 0;
+ }
+@@ -2372,7 +2375,7 @@
+ {
+ 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+ 
+-	schedule_delayed_work(&di->work, 0);
++	queue_delayed_work(system_freezable_wq, &di->work, 0);
+ 	return 0;
+ }
+ #endif /* CONFIG_PM_SLEEP */
+--- a/drivers/power/supply/bq27xxx_battery_i2c.c
++++ b/drivers/power/supply/bq27xxx_battery_i2c.c
+@@ -200,7 +200,7 @@
+ 		return ret;
+ 
+ 	/* Schedule a polling after about 1 min */
+-	schedule_delayed_work(&di->work, 60 * HZ);
++	queue_delayed_work(system_freezable_wq, &di->work, 60 * HZ);
+ 
+ 	i2c_set_clientdata(client, di);
+ 

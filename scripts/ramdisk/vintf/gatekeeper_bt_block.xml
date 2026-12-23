@@ -8,3 +8,8 @@
         <version>1</version>
         <fqname>IBluetoothHci/default</fqname>
     </hal>
+    <hal format="aidl">
+        <name>vendor.xiaomi.hw.touchfeature</name>
+        <version>1</version>
+        <fqname>ITouchFeature/default</fqname>
+    </hal>

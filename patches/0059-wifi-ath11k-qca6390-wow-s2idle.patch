@@ -1,0 +1,155 @@
+Subject: [PATCH] wifi: ath11k: fix QCA6390 WoW s2idle M3 hang and wakeup RDDM on elish
+
+在小米平板 5 Pro (elish, SM8250 + QCA6390) 上开启原生 WoW 挂起/恢复时存在两处根因：
+1. 主线 pcie-qcom 在存在活跃 PCIe 设备时不会将链路切入 L2，保持 L0/L1；
+   ath11k_pci 原先既未在 suspend_noirq 保存状态跳过 pci_prepare_to_sleep()
+   切入 D3hot（导致唤醒后 MHI M3->M0 超时 21 秒），又在 PCIe 保持 L0/D0 时
+   强推 MHI M3（导致已连接 5 GHz 状态唤醒收到 WMI_WOW_HOSTWAKEUP 后固件在
+   cmnos_thread.c:988 触发 RDDM）。对 xiaomi,elish 的 QCA6390：
+   - 清除 QMI host_cap 中的非高通平台/内部睡眠时钟/D3cold PME 标志；
+   - 在 s2idle WoW 挂起/恢复时跳过强制 MHI M3 切换并保持 PCI D0，完整走完
+     WMI WoW 挂起（offload/filter/keepalive/WMI_WOW_ENABLE + HTC suspend ack）
+     与唤醒（WMI_WOW_HOSTWAKEUP + wakeup ack），避免断链重载与 RDDM。
+2. 同步修复 ath11k_mac_op_remove_interface() 与 add_interface 错误路径使用 list_del()，
+   避免固件异常恢复后重复摘除 arvif->list 污染链表引发 ath11k_mac_txpower_recalc() 崩溃。
+
+--- a/drivers/net/wireless/ath/ath11k/qmi.c
++++ b/drivers/net/wireless/ath/ath11k/qmi.c
+@@ -1740,7 +1740,12 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
+ 	req.cal_done_valid = 1;
+ 	req.cal_done = ab->qmi.cal_done;
+ 
+-	if (ab->hw_params.internal_sleep_clock) {
++	/*
++	 * elish 为高通 SM8250 平台，不能上报非高通平台/内部睡眠时钟/D3cold PME 标志，
++	 * 否则 QCA6390 在 MHI M3 唤醒收到 WMI_WOW_HOSTWAKEUP 后会断言进入 RDDM。
++	 */
++	if (ab->hw_params.internal_sleep_clock &&
++	    !of_machine_is_compatible("xiaomi,elish")) {
+ 		req.nm_modem_valid = 1;
+ 
+ 		/* Notify firmware that this is non-qualcomm platform. */
+@@ -1754,10 +1759,13 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
+ 		req.nm_modem |= SLEEP_CLOCK_SELECT_INTERNAL_BIT;
+ 	}
+ 
+-	if (ab->hw_params.global_reset)
++	if (ab->hw_params.global_reset) {
++		req.nm_modem_valid = 1;
+ 		req.nm_modem |= PLATFORM_CAP_PCIE_GLOBAL_RESET;
++	}
+ 
+-	req.nm_modem |= PLATFORM_CAP_PCIE_PME_D3COLD;
++	if (!of_machine_is_compatible("xiaomi,elish"))
++		req.nm_modem |= PLATFORM_CAP_PCIE_PME_D3COLD;
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_QMI, "host cap request\n");
+ 
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -8,6 +8,7 @@
+ #include <linux/msi.h>
+ #include <linux/pci.h>
+ #include <linux/of.h>
++#include <linux/suspend.h>
+ #include <linux/time.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -855,16 +856,30 @@
+ 	ath11k_pci_sw_reset(ab_pci->ab, false);
+ }
+ 
++static bool ath11k_pci_elish_keep_mhi_active(struct ath11k_base *ab)
++{
++	return ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	       of_machine_is_compatible("xiaomi,elish");
++}
++
+ static int ath11k_pci_hif_suspend(struct ath11k_base *ab)
+ {
+ 	struct ath11k_pci *ar_pci = ath11k_pci_priv(ab);
+ 
++	/* pcie-qcom 在 s2idle 保持链路 L0，不推 MHI M3 以避免已连接态唤醒进 RDDM。 */
++	if (ath11k_pci_elish_keep_mhi_active(ab))
++		return 0;
++
+ 	return ath11k_mhi_suspend(ar_pci);
+ }
+ 
+ static int ath11k_pci_hif_resume(struct ath11k_base *ab)
+ {
+ 	struct ath11k_pci *ar_pci = ath11k_pci_priv(ab);
+ 
++	if (ath11k_pci_elish_keep_mhi_active(ab))
++		return 0;
++
+ 	return ath11k_mhi_resume(ar_pci);
+ }
+@@ -1282,11 +1297,32 @@ static __maybe_unused int ath11k_pci_pm_resume_early(struct device *dev)
+ 	return ret;
+ }
+ 
++static __maybe_unused int ath11k_pci_pm_suspend_noirq(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct ath11k_base *ab = dev_get_drvdata(dev);
++	struct ath11k *ar = ab && ab->num_radios ? ab->pdevs[0].ar : NULL;
++
++	if (!ab || test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags))
++		return 0;
++
++	/* WoW 挂起时跳过 pci_prepare_to_sleep 切 D3hot，
++	 * 与 pcie-qcom L0 保持一致，避免 SM8250 唤醒时 MHI 失步或卡死。
++	 */
++	if (ar && ar->state == ATH11K_STATE_ON &&
++	    ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
++	    of_machine_is_compatible("xiaomi,elish"))
++		pci_save_state(pdev);
++
++	return 0;
++}
++
+ static const struct dev_pm_ops __maybe_unused ath11k_pci_pm_ops = {
+ 	SET_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend,
+ 				ath11k_pci_pm_resume)
+ 	SET_LATE_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend_late,
+ 				     ath11k_pci_pm_resume_early)
++	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(ath11k_pci_pm_suspend_noirq, NULL)
+ };
+ 
+ static struct pci_driver ath11k_pci_driver = {
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -7005,7 +7005,8 @@
+ err_vdev_del:
+ 	ath11k_mac_vdev_delete(ar, arvif);
+ 	spin_lock_bh(&ar->data_lock);
+-	list_del(&arvif->list);
++	if (!list_empty(&arvif->list))
++		list_del_init(&arvif->list);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+ err:
+@@ -7078,9 +7079,13 @@
+ err_vdev_del:
+ 	spin_lock_bh(&ar->data_lock);
+-	list_del(&arvif->list);
++	if (!list_empty(&arvif->list))
++		list_del_init(&arvif->list);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+ 	ath11k_peer_cleanup(ar, arvif->vdev_id);
++
++	if (ar->state == ATH11K_STATE_RESTARTING)
++		goto out;
+ 
+ 	idr_for_each(&ar->txmgmt_idr,
+ 		     ath11k_mac_vif_txmgmt_idr_remove, vif);
+@@ -7098,5 +7103,6 @@
+ 
+ 	/* TODO: recalc traffic pause state based on the available vdevs */
+ 
++out:
+ 	mutex_unlock(&ar->conf_mutex);
+ }

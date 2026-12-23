@@ -1,0 +1,24 @@
+Subject: [PATCH] power: report GL56K251 remaining capacity alarm
+
+K81A 原厂 bq27z561_fg.c 的 FG_FLAGS_RCA 为 BatteryStatus 位 9。
+只补充此前误报 NORMAL 的低电告警，不降低现有 FD 临界等级。
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -80,6 +80,7 @@
+ #define BQ27Z561_FLAG_FDC	BIT(4) /* Battery fully discharged */
+ #define BQ27Z561_FLAG_FC	BIT(5) /* Battery fully charged */
+ #define BQ27Z561_FLAG_DIS_CH	BIT(6) /* Battery is discharging */
++#define GL56K251_FLAG_RCA	BIT(9) /* Remaining capacity alarm */
+ 
+ /* control register params */
+ #define BQ27XXX_SEALED			0x20
+@@ -2032,6 +2033,8 @@
+ 			level = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+ 		else if (di->cache.flags & BQ27Z561_FLAG_FDC)
+ 			level = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++		else if (di->chip == BQ27Z561 && (di->cache.flags & GL56K251_FLAG_RCA))
++			level = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
+ 		else
+ 			level = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+ 	} else {

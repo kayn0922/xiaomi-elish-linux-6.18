@@ -21,6 +21,33 @@ uint32_t DrmDisplay::find_prop(uint32_t obj_id, uint32_t obj_type, const char* n
     return found;
 }
 
+uint32_t DrmDisplay::find_prop_enum(uint32_t obj_id, uint32_t obj_type, const char* name,
+                                    const char* enum_name, uint64_t* out_val) {
+    drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, obj_id, obj_type);
+    if (!props) return 0;
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < props->count_props; i++) {
+        drmModePropertyPtr p = drmModeGetProperty(fd, props->props[i]);
+        if (!p) continue;
+        if (strcmp(p->name, name) == 0) {
+            found = p->prop_id;
+            if (out_val && enum_name) {
+                for (int e = 0; e < p->count_enums; e++) {
+                    if (strcmp(p->enums[e].name, enum_name) == 0) {
+                        *out_val = (uint64_t)p->enums[e].value;
+                        break;
+                    }
+                }
+            }
+            drmModeFreeProperty(p);
+            break;
+        }
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+    return found;
+}
+
 bool DrmDisplay::init() {
     const char* paths[] = { "/dev/dri/card1", "/dev/dri/card0" };
     for (int wait_i = 0; wait_i < 60; wait_i++) {
@@ -102,6 +129,7 @@ bool DrmDisplay::init() {
             drmModeFreeResources(res);
 
             drmModePlaneResPtr pres = drmModeGetPlaneResources(fd);
+            planes.clear();
             if (pres) {
                 for (uint32_t i = 0; i < pres->count_planes; i++) {
                     drmModePlanePtr pl = drmModeGetPlane(fd, pres->planes[i]);
@@ -122,10 +150,45 @@ bool DrmDisplay::init() {
                             }
                             drmModeFreeObjectProperties(props);
                         }
+                        DrmPlaneInfo pinfo {};
+                        pinfo.plane_id       = pl->plane_id;
+                        pinfo.type           = ptype;
+                        pinfo.prop_fb_id     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+                        pinfo.prop_in_fence  = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
+                        pinfo.prop_crtc_id   = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+                        pinfo.prop_src_x     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
+                        pinfo.prop_src_y     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
+                        pinfo.prop_src_w     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
+                        pinfo.prop_src_h     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
+                        pinfo.prop_crtc_x    = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+                        pinfo.prop_crtc_y    = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+                        pinfo.prop_crtc_w    = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
+                        pinfo.prop_crtc_h    = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+                        pinfo.prop_zpos      = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "zpos");
+                        pinfo.prop_alpha     = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "alpha");
+                        pinfo.prop_rotation  = find_prop(pl->plane_id, DRM_MODE_OBJECT_PLANE, "rotation");
+                        pinfo.prop_blend_mode = find_prop_enum(pl->plane_id, DRM_MODE_OBJECT_PLANE,
+                                                               "pixel blend mode", "None", &pinfo.blend_none);
+                        find_prop_enum(pl->plane_id, DRM_MODE_OBJECT_PLANE,
+                                       "pixel blend mode", "Pre-multiplied", &pinfo.blend_premulti);
+                        find_prop_enum(pl->plane_id, DRM_MODE_OBJECT_PLANE,
+                                       "pixel blend mode", "Coverage", &pinfo.blend_coverage);
+                        pinfo.has_zpos       = pinfo.prop_zpos != 0;
+                        pinfo.has_alpha      = pinfo.prop_alpha != 0;
+                        pinfo.has_blend_mode = pinfo.prop_blend_mode != 0;
+                        pinfo.has_rotation   = pinfo.prop_rotation != 0;
+                        // 支持 NV12 的平面为 VIG 管线，具备 QSEED3 硬件缩放与 YUV 色彩空间转换能力。
+                        for (uint32_t f = 0; f < pl->count_formats; f++) {
+                            if (pl->formats[f] == E6_DRM_FORMAT_NV12) {
+                                pinfo.has_yuv_scaler = true;
+                                break;
+                            }
+                        }
                         if (ptype == DRM_PLANE_TYPE_PRIMARY) {
                             plane_id = pl->plane_id;
-                            drmModeFreePlane(pl);
-                            break;
+                            planes.insert(planes.begin(), pinfo);
+                        } else if (ptype == DRM_PLANE_TYPE_OVERLAY || ptype == DRM_PLANE_TYPE_CURSOR) {
+                            planes.push_back(pinfo);
                         }
                     }
                     drmModeFreePlane(pl);
@@ -151,8 +214,8 @@ bool DrmDisplay::init() {
             prop_plane_crtc_w   = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
             prop_plane_crtc_h   = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
 
-            ALOGI("DRM display ready: %dx%d@%dHz (vsync=%dns) conn=%u crtc=%u plane=%u",
-                  width, height, mode.vrefresh, vsync_period_ns, conn_id, crtc_id, plane_id);
+            ALOGI("DRM display ready: %dx%d@%dHz (vsync=%dns) conn=%u crtc=%u plane=%u total_planes=%zu",
+                  width, height, mode.vrefresh, vsync_period_ns, conn_id, crtc_id, plane_id, planes.size());
 
             slots.resize(16);
             present_boot_splash_unlocked();
@@ -353,7 +416,7 @@ void DrmDisplay::destroy_fb_unlocked(DrmFb& fb) {
 
 void DrmDisplay::flush_retired_unlocked() {
     for (auto it = retired_fbs.begin(); it != retired_fbs.end(); ) {
-        if (it->fb_id != active_fb_id) {
+        if (it->fb_id != active_fb_id && !is_fb_active_unlocked(it->fb_id)) {
             destroy_fb_unlocked(*it);
             it = retired_fbs.erase(it);
         } else {

@@ -1,0 +1,18 @@
+Subject: [PATCH] power: retry GL56K251 reads on GENI NACK and bus protocol errors
+
+--- a/drivers/power/supply/bq27xxx_battery_i2c.c
++++ b/drivers/power/supply/bq27xxx_battery_i2c.c
+@@ -57,8 +57,12 @@
+ 		if (di->chip == BQ27Z561 && ret < 0)
+ 			dev_warn_ratelimited(di->dev, "gauge read 0x%02x: %d (attempt %d)\n",
+ 					     reg, ret, retry + 1);
++		/* K81A 的 GENI 将 NACK 报作 ENXIO，异常起停报作 EPROTO。
++		 * 只对电量计读取沿用现有三次上限，不重复写命令或秒级超时。
++		 */
+ 		if ((ret == -EBUSY || (di->chip == BQ27Z561 &&
+-		     (ret == -EIO || ret == -EREMOTEIO || ret == -EAGAIN))) &&
++		     (ret == -EIO || ret == -EREMOTEIO || ret == -EAGAIN ||
++		      ret == -ENXIO || ret == -EPROTO))) &&
+ 		    ++retry < 3) {
+ 			usleep_range(10000, 11000);
+ 			continue;

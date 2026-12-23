@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: elish <elish@local>
+Date: Sun, 20 Dec 2026 15:20:00 +0800
+Subject: [PATCH] thermal: elish: expose read-only thermal_message sysfs nodes
+
+HyperOS framework services (ThermalResourceMonitor, SceneContextCollector,
+ArtPolicy, NetworkBoost, CameraOpt) poll /sys/class/thermal/thermal_message/
+board_sensor_temp and related attributes every 10s, generating thousands of
+ENOENT exceptions per hour when absent.
+
+Expose a read-only thermal_message device under thermal_class exclusively on
+xiaomi,elish, backed directly by real hardware thermal zones (skin_therm with
+fallback to battery, in millidegrees Celsius) without altering kernel thermal
+protection trips or faking temperatures.
+
+Signed-off-by: elish <elish@local>
+---
+ drivers/thermal/thermal_core.c | 100 +++++++++++++++++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/drivers/thermal/thermal_core.c b/drivers/thermal/thermal_core.c
+index 111111111111..222222222222 100644
+--- a/drivers/thermal/thermal_core.c
++++ b/drivers/thermal/thermal_core.c
+@@ -1951,5 +1951,105 @@ error:
+ 	mutex_destroy(&thermal_list_lock);
+ 	mutex_destroy(&thermal_governor_lock);
+ 	return result;
+ }
+ postcore_initcall(thermal_init);
++
++/*
++ * 为 Xiaomi elish HyperOS 框架提供只读 thermal_message 兼容接口，
++ * 直接读取真实主线温区（毫摄氏度），不伪造温度也不干预热保护策略。
++ */
++static int elish_thermal_msg_read_zone(const char *name, int *temp)
++{
++	struct thermal_zone_device *pos, *tz = NULL;
++	int ret;
++
++	scoped_guard(mutex, &thermal_list_lock) {
++		list_for_each_entry(pos, &thermal_tz_list, node) {
++			if (!strncasecmp(name, pos->type, THERMAL_NAME_LENGTH)) {
++				tz = pos;
++				get_device(&tz->device);
++				break;
++			}
++		}
++	}
++
++	if (!tz)
++		return -ENODEV;
++
++	ret = thermal_zone_get_temp(tz, temp);
++	put_device(&tz->device);
++	return ret;
++}
++
++static ssize_t elish_thermal_msg_show_temp(char *buf, const char *primary,
++					   const char *fallback)
++{
++	int temp, ret;
++
++	ret = elish_thermal_msg_read_zone(primary, &temp);
++	if (ret && fallback)
++		ret = elish_thermal_msg_read_zone(fallback, &temp);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", temp);
++}
++
++static ssize_t board_sensor_temp_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	return elish_thermal_msg_show_temp(buf, "skin_therm", "battery");
++}
++static DEVICE_ATTR_RO(board_sensor_temp);
++
++static ssize_t ambient_sensor_temp_show(struct device *dev,
++					struct device_attribute *attr,
++					char *buf)
++{
++	return elish_thermal_msg_show_temp(buf, "battery", "skin_therm");
++}
++static DEVICE_ATTR_RO(ambient_sensor_temp);
++
++static ssize_t temp_state_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0\n");
++}
++static DEVICE_ATTR_RO(temp_state);
++
++static ssize_t sconfig_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "-1\n");
++}
++static DEVICE_ATTR_RO(sconfig);
++
++static struct attribute *elish_thermal_msg_attrs[] = {
++	&dev_attr_board_sensor_temp.attr,
++	&dev_attr_ambient_sensor_temp.attr,
++	&dev_attr_temp_state.attr,
++	&dev_attr_sconfig.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(elish_thermal_msg);
++
++static int __init elish_thermal_message_init(void)
++{
++	struct device *dev;
++
++	if (!of_machine_is_compatible("xiaomi,elish") || !thermal_class)
++		return 0;
++
++	dev = device_create_with_groups(thermal_class, NULL, MKDEV(0, 0), NULL,
++					elish_thermal_msg_groups,
++					"thermal_message");
++	if (IS_ERR(dev)) {
++		pr_warn("elish: failed to register thermal_message: %ld\n",
++			PTR_ERR(dev));
++		return 0;
++	}
++
++	pr_info("elish: registered thermal_message sysfs interface\n");
++	return 0;
++}
++late_initcall(elish_thermal_message_init);

@@ -1,23 +1,59 @@
 #include "drm_display.h"
 
-bool DrmDisplay::import_slot_unlocked(int32_t slot, const acomm::NativeHandle& nh) {
-    if (slot < 0 || slot >= 64) return false;
-    if ((size_t)slot >= slots.size()) slots.resize((size_t)slot + 1);
+#include <algorithm>
+
+bool DrmDisplay::is_fb_active_unlocked(uint32_t fb_id) const {
+    if (fb_id == 0) return false;
+    if (fb_id == active_fb_id) return true;
+    return std::find(active_fb_ids.begin(), active_fb_ids.end(), fb_id) != active_fb_ids.end();
+}
+
+void DrmDisplay::retire_or_destroy_fb_unlocked(DrmFb& fb) {
+    if (fb.fb_id == 0) return;
+    if (is_fb_active_unlocked(fb.fb_id)) {
+        retired_fbs.push_back(fb);
+        fb = DrmFb {};
+    } else {
+        destroy_fb_unlocked(fb);
+    }
+}
+
+bool DrmDisplay::create_fb_unlocked(const acomm::NativeHandle& nh, bool force_opaque, DrmFb* out_fb) {
+    if (!out_fb) return false;
+    *out_fb = DrmFb {};
     if (nh.fds.empty() || nh.ints.size() < ELISH618_NUM_INTS) {
-        ALOGE("invalid clientTarget handle (fds=%zu ints=%zu)", nh.fds.size(), nh.ints.size());
         return false;
     }
     const uint32_t magic = (uint32_t)nh.ints[EH_MAGIC - 1];
     if (magic != ELISH618_HANDLE_MAGIC) {
-        ALOGE("unexpected handle magic 0x%x", magic);
         return false;
     }
     uint32_t w = (uint32_t)nh.ints[EH_WIDTH - 1];
     uint32_t h = (uint32_t)nh.ints[EH_HEIGHT - 1];
     uint32_t stride_b = (uint32_t)nh.ints[EH_STRIDE_BYTES - 1];
     uint32_t fourcc = (uint32_t)nh.ints[EH_FOURCC - 1];
+    uint32_t uv_off = (uint32_t)nh.ints[EH_UV_OFFSET - 1];
+    uint32_t uv_stride = (uint32_t)nh.ints[EH_UV_STRIDE - 1];
+    uint32_t v_off = (uint32_t)nh.ints[EH_V_OFFSET - 1];
     int raw_fd = nh.fds[0].get();
-    if (raw_fd < 0) return false;
+    if (raw_fd < 0 || w == 0 || h == 0 || stride_b == 0) return false;
+
+    // 支持 DPU 线性平面直出的常见 RGB 以及 VIG 硬件平面支持的线性 NV12/NV21/YV12。
+    if (fourcc == 0) fourcc = E6_DRM_FORMAT_ABGR8888;
+    if (force_opaque && fourcc == E6_DRM_FORMAT_ABGR8888) {
+        fourcc = E6_DRM_FORMAT_XBGR8888;
+    }
+    const bool is_nv = (fourcc == E6_DRM_FORMAT_NV12 || fourcc == E6_DRM_FORMAT_NV21);
+    const bool is_yv12 = (fourcc == E6_DRM_FORMAT_YVU420);
+    if (!is_nv && !is_yv12 &&
+        fourcc != E6_DRM_FORMAT_ABGR8888 &&
+        fourcc != E6_DRM_FORMAT_XBGR8888 &&
+        fourcc != E6_DRM_FORMAT_ARGB8888 &&
+        fourcc != E6_DRM_FORMAT_RGB565) {
+        return false;
+    }
+    if ((is_nv || is_yv12) && (uv_off == 0 || uv_stride == 0)) return false;
+    if (is_yv12 && v_off == 0) return false;
 
     int dup_fd = dup(raw_fd);
     if (dup_fd < 0) return false;
@@ -32,10 +68,20 @@ bool DrmDisplay::import_slot_unlocked(int32_t slot, const acomm::NativeHandle& n
     uint32_t handles[4] = { gem, 0, 0, 0 };
     uint32_t pitches[4] = { stride_b, 0, 0, 0 };
     uint32_t offsets[4] = { 0, 0, 0, 0 };
-    uint32_t fb_id = 0;
-    if (fourcc == 0 || fourcc == E6_DRM_FORMAT_ABGR8888) {
-        fourcc = E6_DRM_FORMAT_XBGR8888;
+    if (is_nv) {
+        handles[1] = gem;
+        pitches[1] = uv_stride;
+        offsets[1] = uv_off;
+    } else if (is_yv12) {
+        // DRM YVU420 平面顺序为 Y、V、U；handle 中 EH_UV_OFFSET 存第二平面(V)，EH_V_OFFSET 存第三平面(U)。
+        handles[1] = gem;
+        pitches[1] = uv_stride;
+        offsets[1] = uv_off;
+        handles[2] = gem;
+        pitches[2] = uv_stride;
+        offsets[2] = v_off;
     }
+    uint32_t fb_id = 0;
     int ret = drmModeAddFB2(fd, w, h, fourcc, handles, pitches, offsets, &fb_id, 0);
     if (ret != 0 && fourcc == E6_DRM_FORMAT_XBGR8888) {
         fourcc = E6_DRM_FORMAT_ABGR8888;
@@ -50,16 +96,235 @@ bool DrmDisplay::import_slot_unlocked(int32_t slot, const acomm::NativeHandle& n
         return false;
     }
 
-    if (slots[slot].fb_id != 0) {
-        if (slots[slot].fb_id == active_fb_id) {
-            retired_fbs.push_back(slots[slot]);
-            slots[slot] = DrmFb {};
-        } else {
-            destroy_fb_unlocked(slots[slot]);
+    *out_fb = DrmFb { fb_id, gem, w, h, stride_b, fourcc, dup_fd };
+    return true;
+}
+
+bool DrmDisplay::import_slot_unlocked(int32_t slot, const acomm::NativeHandle& nh) {
+    if (slot < 0 || slot >= 64) return false;
+    if ((size_t)slot >= slots.size()) slots.resize((size_t)slot + 1);
+    DrmFb fb {};
+    // 保留 clientTarget 的 Alpha 通道（ABGR8888），供混合合成叠加在底层硬件平面之上；
+    // 单平面全客户端模式仍通过 blend_none 忽略 Alpha，不影响原画面表现。
+    if (!create_fb_unlocked(nh, false, &fb)) {
+        ALOGE("failed to import clientTarget slot=%d", slot);
+        return false;
+    }
+    retire_or_destroy_fb_unlocked(slots[slot]);
+    slots[slot] = fb;
+    return true;
+}
+
+static void add_plane_props(drmModeAtomicReqPtr req, const DrmPlaneInfo& pinfo,
+                            uint32_t crtc_id, const DrmPlaneLayer* layer, bool include_fence) {
+    if (!layer) {
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_fb_id, 0);
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_id, 0);
+        return;
+    }
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_fb_id, layer->fb_id);
+    if (include_fence && pinfo.prop_in_fence) {
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_in_fence,
+                                 (uint64_t)(int64_t)layer->in_fence);
+    }
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_id, crtc_id);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_src_x, layer->src_x);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_src_y, layer->src_y);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_src_w, layer->src_w);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_src_h, layer->src_h);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_x, (uint64_t)(int64_t)layer->crtc_x);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_y, (uint64_t)(int64_t)layer->crtc_y);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_w, layer->crtc_w);
+    drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_crtc_h, layer->crtc_h);
+    if (pinfo.has_zpos) {
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_zpos, layer->zpos);
+    }
+    if (pinfo.has_alpha) {
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_alpha, layer->alpha);
+    }
+    if (pinfo.has_blend_mode) {
+        uint64_t bval = pinfo.blend_premulti;
+        if (layer->blend_mode == 2) bval = pinfo.blend_none;
+        else if (layer->blend_mode == 1) bval = pinfo.blend_coverage;
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_blend_mode, bval);
+    }
+    if (pinfo.has_rotation) {
+        drmModeAtomicAddProperty(req, pinfo.plane_id, pinfo.prop_rotation, layer->rotation);
+    }
+}
+
+static bool assign_planes_for_layers(const std::vector<DrmPlaneInfo>& planes,
+                                     const std::vector<DrmPlaneLayer>& layers,
+                                     std::vector<int>* plane_to_layer) {
+    plane_to_layer->assign(planes.size(), -1);
+    std::vector<bool> used(planes.size(), false);
+    // 优先把需要 YUV 解码或硬件缩放的图层分配到 VIG 平面（has_yuv_scaler），其余图层优先使用 DMA 平面，避免浪费 VIG。
+    for (size_t li = 0; li < layers.size(); li++) {
+        if (!layers[li].needs_vig) continue;
+        bool placed = false;
+        for (size_t pi = 0; pi < planes.size(); pi++) {
+            if (!used[pi] && planes[pi].has_yuv_scaler) {
+                used[pi] = true;
+                (*plane_to_layer)[pi] = (int)li;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) return false;
+    }
+    for (size_t li = 0; li < layers.size(); li++) {
+        if (layers[li].needs_vig) continue;
+        bool placed = false;
+        for (size_t pi = 0; pi < planes.size(); pi++) {
+            if (!used[pi] && !planes[pi].has_yuv_scaler) {
+                used[pi] = true;
+                (*plane_to_layer)[pi] = (int)li;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            for (size_t pi = 0; pi < planes.size(); pi++) {
+                if (!used[pi]) {
+                    used[pi] = true;
+                    (*plane_to_layer)[pi] = (int)li;
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if (!placed) return false;
+    }
+    return true;
+}
+
+bool DrmDisplay::test_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers) {
+    if (fd < 0 || !powered_on || !modeset_done || boot_splash_active_) return false;
+    if (plane_layers.empty() || plane_layers.size() > planes.size()) return false;
+    std::vector<int> map;
+    if (!assign_planes_for_layers(planes, plane_layers, &map)) return false;
+
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return false;
+    for (size_t i = 0; i < planes.size(); i++) {
+        const DrmPlaneLayer* layer = (map[i] >= 0) ? &plane_layers[map[i]] : nullptr;
+        add_plane_props(req, planes[i], crtc_id, layer, false);
+    }
+    int ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
+    drmModeAtomicFree(req);
+    return ret == 0;
+}
+
+int DrmDisplay::present_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers, bool is_mixed) {
+    if (fd < 0 || !powered_on || plane_layers.empty() || plane_layers.size() > planes.size()) {
+        return -1;
+    }
+    // 唤醒首帧或启动动画过滤期走单平面 clientTarget 路径，不走多平面。
+    if (!modeset_done || boot_splash_active_) return -1;
+    std::vector<int> map;
+    if (!assign_planes_for_layers(planes, plane_layers, &map)) return -1;
+
+    auto build_multi_req = [&](int32_t* out_fence_ptr) -> drmModeAtomicReqPtr {
+        drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+        if (!req) return nullptr;
+        if (prop_crtc_out_fence && out_fence_ptr) {
+            drmModeAtomicAddProperty(req, crtc_id, prop_crtc_out_fence,
+                                     (uint64_t)(uintptr_t)out_fence_ptr);
+        }
+        for (size_t i = 0; i < planes.size(); i++) {
+            const DrmPlaneLayer* layer = (map[i] >= 0) ? &plane_layers[map[i]] : nullptr;
+            add_plane_props(req, planes[i], crtc_id, layer, true);
+        }
+        return req;
+    };
+
+    // 两帧流水线（earlyGl > 8.33 ms）下，若上一帧的 CRTC 翻转 fence 尚未完成，先等待其就绪再提交，
+    // 避免明知内核仅允许单笔在途 NONBLOCK 提交仍盲发 ioctl 造成 CRTC 锁竞争与无效重建请求。
+    auto drain_prev_out_fence = [&]() {
+        if (prev_out_fence < 0) return;
+        struct pollfd pfd { prev_out_fence, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 0);
+        if (pr == 0) {
+            if (wait_fence_fd_ms(prev_out_fence, 36)) {
+                close(prev_out_fence);
+                prev_out_fence = -1;
+            }
+        } else if (pr > 0) {
+            close(prev_out_fence);
+            prev_out_fence = -1;
+        }
+    };
+
+    drain_prev_out_fence();
+
+    int32_t out_fence = -1;
+    int ret = -1;
+    int commit_errno = 0;
+    drmModeAtomicReqPtr req = build_multi_req(&out_fence);
+    if (!req) return -1;
+    ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+    commit_errno = errno;
+    drmModeAtomicFree(req);
+
+    if (ret != 0 && commit_errno == EBUSY) {
+        const int64_t deadline = monotonic_ns() + 36000000LL;
+        int retries = 0;
+        if (prev_out_fence >= 0) {
+            if (wait_fence_fd_ms(prev_out_fence, 36)) {
+                close(prev_out_fence);
+                prev_out_fence = -1;
+            }
+        }
+        while (ret != 0 && commit_errno == EBUSY && monotonic_ns() < deadline) {
+            // VBlank IRQ 置位 out_fence 与内核 commit_hw_done kworker 收尾间偶有 ~50-100 us 窗口。
+            usleep(100);
+            retries++;
+            if (out_fence >= 0) close(out_fence);
+            out_fence = -1;
+            drmModeAtomicReqPtr nreq = build_multi_req(&out_fence);
+            if (!nreq) break;
+            ret = drmModeAtomicCommit(fd, nreq, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+            commit_errno = errno;
+            drmModeAtomicFree(nreq);
+        }
+        // 仅将超出正常 kworker 收尾窗口（>3 次 / >300 us）或最终失败的提交计入异常 EBUSY。
+        if (ret != 0 || retries > 3) {
+            ebusy_count++;
         }
     }
-    slots[slot] = DrmFb { fb_id, gem, w, h, stride_b, fourcc, dup_fd };
-    return true;
+
+    if (ret != 0) {
+        ALOGE("multi-plane drmModeAtomicCommit(planes=%zu) failed: %s",
+              plane_layers.size(), strerror(commit_errno));
+        if (out_fence >= 0) close(out_fence);
+        return -1;
+    }
+
+    if (prev_out_fence >= 0) {
+        close(prev_out_fence);
+        prev_out_fence = -1;
+    }
+    if (out_fence >= 0) {
+        prev_out_fence = dup(out_fence);
+    }
+
+    active_fb_ids.clear();
+    for (const auto& l : plane_layers) {
+        active_fb_ids.push_back(l.fb_id);
+    }
+    active_fb_id = plane_layers[0].fb_id;
+    frame_count++;
+    if (is_mixed) {
+        mixed_frame_count++;
+    } else {
+        device_frame_count++;
+    }
+    if ((frame_count % 2400) == 0) {
+        ALOGI("presented frame #%" PRIu64 " (planes=%zu dev=%" PRIu64 " mix=%" PRIu64 " cli=%" PRIu64 " ebusy=%" PRIu64 ")",
+              frame_count, plane_layers.size(), device_frame_count, mixed_frame_count, client_frame_count, ebusy_count);
+    }
+    flush_retired_unlocked();
+    return out_fence;
 }
 
 int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
@@ -146,6 +411,17 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
         drmModeAtomicAddProperty(r, plane_id, prop_plane_crtc_y, 0);
         drmModeAtomicAddProperty(r, plane_id, prop_plane_crtc_w, (uint64_t)width);
         drmModeAtomicAddProperty(r, plane_id, prop_plane_crtc_h, (uint64_t)height);
+        if (!planes.empty()) {
+            const DrmPlaneInfo& p0 = planes[0];
+            if (p0.has_zpos) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_zpos, 0);
+            if (p0.has_alpha) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_alpha, 0xffff);
+            if (p0.has_blend_mode) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_blend_mode, p0.blend_none);
+            if (p0.has_rotation) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_rotation, 1);
+            // 切回单平面客户端合成时关闭其余叠加平面，避免上一帧残留图层。
+            for (size_t i = 1; i < planes.size(); i++) {
+                add_plane_props(r, planes[i], crtc_id, nullptr, false);
+            }
+        }
         return r;
     };
 
@@ -161,28 +437,36 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
         commit_errno = errno;
         drmModeAtomicFree(req);
     } else {
+        if (prev_out_fence >= 0) {
+            struct pollfd pfd { prev_out_fence, POLLIN, 0 };
+            int pr = poll(&pfd, 1, 0);
+            if (pr == 0) {
+                if (wait_fence_fd_ms(prev_out_fence, 36)) {
+                    close(prev_out_fence);
+                    prev_out_fence = -1;
+                }
+            } else if (pr > 0) {
+                close(prev_out_fence);
+                prev_out_fence = -1;
+            }
+        }
         drmModeAtomicReqPtr req = build_atomic_req(false, &out_fence);
         if (!req) return -1;
         ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
         commit_errno = errno;
         drmModeAtomicFree(req);
         if (ret != 0 && commit_errno == EBUSY) {
-            // 等待上一帧的 VBlank fence（常规 2-4ms 唤醒，冷启着色器编译放宽至 36ms），唤醒后立即非阻塞重试。
             const int64_t deadline = monotonic_ns() + 36000000LL;
-            bool waited_fence = false;
+            int retries = 0;
             if (prev_out_fence >= 0) {
-                waited_fence = wait_fence_fd_ms(prev_out_fence, 36);
-                if (waited_fence) {
+                if (wait_fence_fd_ms(prev_out_fence, 36)) {
                     close(prev_out_fence);
                     prev_out_fence = -1;
                 }
             }
-            bool first_retry = waited_fence;
-            while (ret != 0 && commit_errno == EBUSY && (first_retry || monotonic_ns() < deadline)) {
-                if (!first_retry) {
-                    usleep(200);
-                }
-                first_retry = false;
+            while (ret != 0 && commit_errno == EBUSY && monotonic_ns() < deadline) {
+                usleep(100);
+                retries++;
                 if (out_fence >= 0) close(out_fence);
                 out_fence = -1;
                 drmModeAtomicReqPtr nreq = build_atomic_req(false, &out_fence);
@@ -190,6 +474,9 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
                 ret = drmModeAtomicCommit(fd, nreq, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
                 commit_errno = errno;
                 drmModeAtomicFree(nreq);
+            }
+            if (ret != 0 || retries > 3) {
+                ebusy_count++;
             }
         }
         if (ret != 0 && commit_errno == EINVAL) {
@@ -222,8 +509,11 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
     }
 
     modeset_done = true;
+    active_fb_ids.clear();
+    active_fb_ids.push_back(fb.fb_id);
     active_fb_id = fb.fb_id;
     frame_count++;
+    client_frame_count++;
 
     // 首帧提交使用同步 modeset，返回时当前用户的画面已经交给扫描引擎。
     if (need_modeset) {
@@ -231,8 +521,8 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
         ALOGI("display first frame fb=%u", fb.fb_id);
     }
     if ((frame_count % 2400) == 0) {
-        ALOGI("presented frame #%" PRIu64 " (fb=%u %ux%u 120Hz zero-copy)",
-              frame_count, fb.fb_id, fb.width, fb.height);
+        ALOGI("presented frame #%" PRIu64 " (client fb=%u dev=%" PRIu64 " mix=%" PRIu64 " cli=%" PRIu64 " ebusy=%" PRIu64 ")",
+              frame_count, fb.fb_id, device_frame_count, mixed_frame_count, client_frame_count, ebusy_count);
     }
     flush_retired_unlocked();
     return out_fence;
@@ -264,8 +554,15 @@ bool DrmDisplay::set_power(bool on) {
     if (!on && modeset_done.load()) {
         drmModeAtomicReqPtr req = drmModeAtomicAlloc();
         if (!req) return false;
-        drmModeAtomicAddProperty(req, plane_id, prop_plane_fb_id, 0);
-        drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_id, 0);
+        if (!planes.empty()) {
+            for (const auto& p : planes) {
+                drmModeAtomicAddProperty(req, p.plane_id, p.prop_fb_id, 0);
+                drmModeAtomicAddProperty(req, p.plane_id, p.prop_crtc_id, 0);
+            }
+        } else {
+            drmModeAtomicAddProperty(req, plane_id, prop_plane_fb_id, 0);
+            drmModeAtomicAddProperty(req, plane_id, prop_plane_crtc_id, 0);
+        }
         drmModeAtomicAddProperty(req, conn_id, prop_conn_crtc_id, 0);
         drmModeAtomicAddProperty(req, crtc_id, prop_crtc_active, 0);
         drmModeAtomicAddProperty(req, crtc_id, prop_crtc_mode_id, 0);
@@ -279,6 +576,7 @@ bool DrmDisplay::set_power(bool on) {
         write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
         modeset_done.store(false);
         boot_splash_active_ = false;
+        active_fb_ids.clear();
         active_fb_id = 0;
         if (prev_out_fence >= 0) close(prev_out_fence);
         prev_out_fence = -1;

@@ -50,7 +50,7 @@ static int adev_set_mode(audio_hw_device_t *dev, audio_mode_t mode) {
     adev->mode = mode;
     int status = 0;
     if (adev->shared_out_fd >= 0 && adev->headphone)
-        status = configure_playback_route(true, mode);
+        status = apply_output_route_locked(adev, true);
     pthread_mutex_unlock(&adev->out_pcm_lock);
     return status;
 }

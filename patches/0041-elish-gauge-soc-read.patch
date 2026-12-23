@@ -1,0 +1,49 @@
+Subject: [PATCH] power: read GL56K251 RSOC with the stock register width
+
+K81A 原厂 bq27z561_fg.c 的 fg_read_rsoc 用 8 位 regmap_read 读取 0x2c，
+不同于使用 fg_read_word 的温度、电压和容量寄存器。保留真实零电量和 FD。
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1051,7 +1051,7 @@
+ 	[BQ27426]   = BQ27XXX_DATA(bq27426,   0x80008000, BQ27XXX_O_UTOT | BQ27XXX_O_CFGUP | BQ27XXX_O_RAM),
+ 	[BQ27441]   = BQ27XXX_DATA(bq27441,   0x80008000, BQ27XXX_O_UTOT | BQ27XXX_O_CFGUP | BQ27XXX_O_RAM),
+ 	[BQ27621]   = BQ27XXX_DATA(bq27621,   0x80008000, BQ27XXX_O_UTOT | BQ27XXX_O_CFGUP | BQ27XXX_O_RAM),
+-	[BQ27Z561]  = BQ27XXX_DATA(bq27z561,  0         , BQ27Z561_O_BITS),
++	[BQ27Z561]  = BQ27XXX_DATA(bq27z561,  0         , BQ27Z561_O_BITS | BQ27XXX_O_SOC_SI),
+ 	[BQ28Z610]  = BQ27XXX_DATA(bq28z610,  0         , BQ27Z561_O_BITS),
+ 	[BQ34Z100]  = BQ27XXX_DATA(bq34z100,  0         , BQ27XXX_O_OTDC | BQ27XXX_O_SOC_SI | \
+ 							  BQ27XXX_O_HAS_CI | BQ27XXX_O_MUL_CHEM),
+@@ -1579,6 +1579,18 @@
+ 	else
+ 		soc = bq27xxx_read(di, BQ27XXX_REG_SOC, false);
+ 
++	/* 读到越界值或从非零变为零时，先重新采样，不做百分比平滑。
++	 * 首次零值若未能复读，仍保留零，不能用旧电量遮住真实放空。
++	 */
++	if (di->chip == BQ27Z561 && (soc > 100 || (!soc && di->cache.capacity > 0))) {
++		int confirm = bq27xxx_read(di, BQ27XXX_REG_SOC, true);
++
++		if (confirm >= 0 && confirm <= 100)
++			soc = confirm;
++		else if (soc > 100)
++			return confirm < 0 ? confirm : -ENODATA;
++	}
++
+ 	if (soc < 0)
+ 		dev_dbg(di->dev, "error reading State-of-Charge\n");
+ 
+@@ -2140,6 +2152,13 @@
+ 	     (di->cache.flags < 0 || di->cache.capacity < 0)) ||
+ 	    time_is_before_jiffies(di->last_update + 5 * HZ))
+ 		bq27xxx_battery_update_unlocked(di);
++	/* flags 失败时临时 cache.capacity 为零，读取两者必须属于同一代缓存。 */
++	if (di->chip == BQ27Z561 && psp == POWER_SUPPLY_PROP_CAPACITY) {
++		ret = di->cache.flags < 0 ? di->cache.flags :
++			bq27xxx_simple_value(di->cache.capacity, val);
++		mutex_unlock(&di->lock);
++		return ret;
++	}
+ 	/* HyperOS 对 CRITICAL 立即请求关机。不能用五秒前的 FD 代替当前状态。
+ 	 * 仅在电量计确认 FD 解除时更新判断；读失败仍保留低电保护。 */
+ 	if (di->chip == BQ27Z561 && psp == POWER_SUPPLY_PROP_CAPACITY_LEVEL) {

@@ -1,0 +1,70 @@
+Subject: [PATCH] elish: mark s2idle boundaries only during explicit console debugging
+
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -110,6 +110,7 @@ static void s2idle_enter(void)
+ 	s2idle_state = S2IDLE_STATE_ENTER;
+ 	raw_spin_unlock_irq(&s2idle_lock);
+ 
++	elish_suspend_stage("idle_wait");
+ 	/* Push all the CPUs into the idle loop. */
+ 	wake_up_all_idle_cpus();
+ 	/* Make the current CPU wait so it can enter the idle loop too. */
+@@ -121,6 +122,7 @@ static void s2idle_enter(void)
+ 	 * consistent system state.
+ 	 */
+ 	wake_up_all_idle_cpus();
++	elish_suspend_stage("idle_wake");
+ 
+ 	raw_spin_lock_irq(&s2idle_lock);
+ 
+@@ -418,6 +420,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	if (error)
+ 		goto Platform_finish;
+ 
++	elish_suspend_stage("suspend_late");
+ 	error = dpm_suspend_late(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("late suspend of devices failed\n");
+@@ -427,6 +430,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	if (error)
+ 		goto Devices_early_resume;
+ 
++	elish_suspend_stage("suspend_noirq");
+ 	error = dpm_suspend_noirq(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("noirq suspend of devices failed\n");
+@@ -477,6 +481,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	pm_sleep_enable_secondary_cpus();
+ 
+  Platform_wake:
++	elish_suspend_stage("resume_noirq");
+ 	platform_resume_noirq(state);
+ 	dpm_resume_noirq(PMSG_RESUME);
+ 
+@@ -484,6 +489,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	platform_resume_early(state);
+ 
+  Devices_early_resume:
++	elish_suspend_stage("resume_early");
+ 	dpm_resume_early(PMSG_RESUME);
+ 
+  Platform_finish:
+@@ -514,6 +520,7 @@ int suspend_devices_and_enter(suspend_state_t state)
+ 
+ 	console_suspend_all();
+ 	suspend_test_start();
++	elish_suspend_stage("suspend_devices");
+ 	error = dpm_suspend_start(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("Some devices failed to suspend, or early wake event detected\n");
+@@ -529,7 +536,9 @@ int suspend_devices_and_enter(suspend_state_t state)
+ 
+  Resume_devices:
+ 	suspend_test_start();
++	elish_suspend_stage("resume_devices");
+ 	dpm_resume_end(PMSG_RESUME);
++	elish_suspend_stage("devices_ready");
+ 	suspend_test_finish("resume devices");
+ 	trace_suspend_resume(TPS("console_resume_all"), state, true);
+ 	console_resume_all();

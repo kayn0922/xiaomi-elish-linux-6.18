@@ -1,0 +1,54 @@
+Subject: [PATCH] alarmtimer: check imminent wakeups before elish s2idle disconnects Wi-Fi
+
+在 elish 上，cfg80211 的断链早于 alarmtimer 的 suspend。闹钟已经
+不足两秒时，在 prepare 阶段拒绝同一次挂起，避免未睡眠却丢失网络。
+保留原 suspend 的最终检查、freezer 处理、RTC 编程及唤醒保护。
+
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -21,4 +21,6 @@
+ #include <linux/alarmtimer.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/suspend.h>
+ #include <linux/platform_device.h>
+ #include <linux/posix-timers.h>
+@@ -832,6 +834,38 @@
+ 
+ 
++#if defined(CONFIG_RTC_CLASS) && defined(CONFIG_SUSPEND)
++static int elish_alarmtimer_prepare(struct device *dev)
++{
++	int index;
++
++	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !of_machine_is_compatible("xiaomi,elish") || !alarmtimer_get_rtcdev())
++		return 0;
++
++	/* 只预判已排队的唤醒闹钟，不消耗 freezer_delta，不改写 RTC。 */
++	for (index = 0; index < ALARM_NUMTYPE; index++) {
++		struct alarm_base *base = &alarm_bases[index];
++		struct timerqueue_node *next;
++		bool imminent;
++
++		scoped_guard(spinlock_irqsave, &base->lock) {
++			next = timerqueue_getnext(&base->timerqueue);
++			imminent = next && ktime_before(next->expires,
++					ktime_add_ns(base->get_ktime(), 2 * NSEC_PER_SEC));
++		}
++		if (imminent) {
++			pm_wakeup_event(dev, 2 * MSEC_PER_SEC);
++			return -EBUSY;
++		}
++	}
++	return 0;
++}
++#endif
++
+ /* Suspend hook structures */
+ static const struct dev_pm_ops alarmtimer_pm_ops = {
++#if defined(CONFIG_RTC_CLASS) && defined(CONFIG_SUSPEND)
++	.prepare = elish_alarmtimer_prepare,
++#endif
+ 	.suspend = alarmtimer_suspend,
+ 	.resume = alarmtimer_resume,

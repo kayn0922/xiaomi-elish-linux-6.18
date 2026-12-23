@@ -17,6 +17,18 @@
 #define MAX_BRIGHTNESS 2047
 #define REG_MAX 0x15
 
+/* 关机充电跳过 Magisk，原厂 charger 和 init 只认 panel0-backlight。
+ * 正常启动仍使用 Composer3 约定的 ktz8866-backlight。
+ */
+static bool charger_mode;
+
+static int __init ktz8866_boot_mode(char *mode)
+{
+	charger_mode = !strcmp(mode, "charger");
+	return 1;
+}
+__setup("androidboot.mode=", ktz8866_boot_mode);
+
 /* reg */
 #define DEVICE_ID 0x01
 #define BL_CFG1 0x02
@@ -158,7 +170,8 @@ static int ktz8866_probe(struct i2c_client *client)
 	props.brightness = DEFAULT_BRIGHTNESS;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
-	backlight_dev = devm_backlight_device_register(&client->dev, "ktz8866-backlight",
+	backlight_dev = devm_backlight_device_register(&client->dev,
+					charger_mode ? "panel0-backlight" : "ktz8866-backlight",
 					&client->dev, ktz, &ktz8866_backlight_ops, &props);
 	if (IS_ERR(backlight_dev))
 		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),

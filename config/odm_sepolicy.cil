@@ -1,0 +1,4 @@
+; 关机充电不经过 Magisk。沿用原厂 charger/health 已获准访问的类型，仅匹配主线实际节点。
+(genfscon sysfs /devices/platform/soc/8c0000.geniqup/884000.i2c/i2c-15/15-0065/power_supply/usb/online (u object_r vendor_sysfs_usb_supply ((s0) (s0))))
+(genfscon sysfs /devices/platform/soc/ac0000.geniqup/a94000.i2c/i2c-13/13-0055/power_supply/battery (u object_r vendor_sysfs_battery_supply ((s0) (s0))))
+(genfscon sysfs /devices/platform/soc/ac0000.geniqup/a8c000.i2c/i2c-11/11-0011/backlight/panel0-backlight/brightness (u object_r vendor_sysfs_graphics ((s0) (s0))))

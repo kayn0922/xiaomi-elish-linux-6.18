@@ -1,0 +1,85 @@
+Subject: [PATCH] power: elish: send periodic PPS keepalive within USB-PD 10s limit
+
+USB-PD 3.0 规范要求 PPS 模式下 Sink 每不超过 10 秒向 Source 发送一次
+Request 以维持 PPS 合同；Linux 6.18 tcpm 未内置自动 PPS 保活定时器。
+此前 elish_cp_pps_work 在电流爬升至稳态 max_ma 且电池电压变化小于
+40 mV 时跳过电压/电流下发，超过 10-15 秒后小米 67W 适配器会因 PPS
+超时主动发起 Hard Reset 并断流回落 5V。
+
+本补丁记录最近一次 PPS 请求时间，在稳态充电期间每隔 6 秒强制重发一次
+当前目标电压请求以维持 PPS 合同，避免稳态快充断流。
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -20,6 +20,7 @@
+ #include <linux/i2c.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
++#include <linux/jiffies.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+ #include <linux/of.h>
+@@ -71,6 +72,7 @@
+ #define ELISH_CP_SLAVE_ON_MA		2200
+ #define ELISH_CP_POLL_MS		1500
+ #define ELISH_CP_IDLE_POLL_MS		3000
++#define ELISH_CP_PPS_KEEPALIVE_MS	6000
+ 
+ static bool fast_charge_enable = true;
+ module_param(fast_charge_enable, bool, 0644);
+@@ -121,6 +123,7 @@
+ 	int req_mv;
+ 	int req_ma;
+ 	int low_curr_cnt;
++	unsigned long last_pps_req_jiffies;
+ };
+ 
+ static void elish_emit_qc_uevent(struct elish_cp_mon *cp);
+@@ -292,6 +295,7 @@
+ 	master->req_mv = 0;
+ 	master->req_ma = 0;
+ 	master->low_curr_cnt = 0;
++	master->last_pps_req_jiffies = 0;
+ 	elish_cp_set_pps_awake(master, false);
+ }
+ 
+@@ -401,6 +405,7 @@
+ 				cp->req_mv = (cp->req_mv / 20) * 20;
+ 				cp->req_ma = ELISH_CP_PPS_INIT_MA;
+ 				cp->low_curr_cnt = 0;
++				cp->last_pps_req_jiffies = jiffies;
+ 
+ 				if (bq2597x_hw_init_safe(cp) ||
+ 				    (g_bq_slave && bq2597x_hw_init_safe(g_bq_slave))) {
+@@ -467,13 +472,22 @@
+ 	else
+ 		target_ma = max_ma;
+ 
+-	if (abs(target_mv - cp->req_mv) >= 40 || !cp->cp_active) {
++	/*
++	 * USB-PD 3.0 要求 PPS 模式下每 <=10s 续发一次请求；
++	 * 电流与电压进入稳态后每 6s 续发一次电压请求以维持 PPS 合同。
++	 */
++	if (abs(target_mv - cp->req_mv) >= 40 || !cp->cp_active ||
++	    (cp->cp_active &&
++	     time_after_eq(jiffies,
++			   cp->last_pps_req_jiffies +
++			   msecs_to_jiffies(ELISH_CP_PPS_KEEPALIVE_MS)))) {
+ 		setv.intval = target_mv * 1000;
+ 		if (power_supply_set_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &setv) < 0) {
+ 			elish_cp_stop_pps(cp, tcpm, "pps set voltage failed");
+ 			goto out_put;
+ 		}
+ 		cp->req_mv = target_mv;
++		cp->last_pps_req_jiffies = jiffies;
+ 	}
+ 	if (target_ma != cp->req_ma || !cp->cp_active) {
+ 		setv.intval = target_ma * 1000;
+@@ -482,6 +496,7 @@
+ 			goto out_put;
+ 		}
+ 		cp->req_ma = target_ma;
++		cp->last_pps_req_jiffies = jiffies;
+ 	}
+ 
+ 	/* 刷新双电荷泵 5s 看门狗并控制主/从并联开启 */

@@ -1,0 +1,31 @@
+--- a/drivers/power/supply/bq27xxx_battery_i2c.c
++++ b/drivers/power/supply/bq27xxx_battery_i2c.c
+@@ -53,8 +53,15 @@
+ 		ret = i2c_transfer(client->adapter, msg, ARRAY_SIZE(msg));
+-		if (ret == -EBUSY && ++retry < 3) {
+-			/* sleep 10 milliseconds when busy */
++		/* 必须完成寄存器寻址和读取两条消息，否则 data 尚未写入。 */
++		if (ret >= 0 && ret != ARRAY_SIZE(msg))
++			ret = -EIO;
++		if (di->chip == BQ27Z561 && ret < 0)
++			dev_warn_ratelimited(di->dev, "gauge read 0x%02x: %d (attempt %d)\n",
++					     reg, ret, retry + 1);
++		if ((ret == -EBUSY || (di->chip == BQ27Z561 &&
++		     (ret == -EIO || ret == -EREMOTEIO || ret == -EAGAIN))) &&
++		    ++retry < 3) {
+ 			usleep_range(10000, 11000);
+ 			continue;
+ 		}
+ 		break;
+ 	} while (1);
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -2137,4 +2137,7 @@
+ 	mutex_lock(&di->lock);
+-	if (time_is_before_jiffies(di->last_update + 5 * HZ))
++	/* GL56K251 读失败不复用五秒错误缓存；下一次查询重新读取，不代填旧电量。 */
++	if ((di->chip == BQ27Z561 &&
++	     (di->cache.flags < 0 || di->cache.capacity < 0)) ||
++	    time_is_before_jiffies(di->last_update + 5 * HZ))
+ 		bq27xxx_battery_update_unlocked(di);
+ 	mutex_unlock(&di->lock);

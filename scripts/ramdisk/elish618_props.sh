@@ -25,6 +25,20 @@ fi
 # 屏蔽纯 Wi-Fi 平板上因缺少蜂窝调制解调器而以 2Hz 崩溃重启抢占锁的 TeleService / HyperPhone；
 # 将全部澎湃横屏开机动画等比缩放为 1600x2400 内存副本并覆盖挂载。
 if [ "$1" = "--post-fs" ]; then
+  # SystemConfig 会合并 system_ext 的 GSM 和 IMS 声明。只在 Wi-Fi 版、
+  # PackageManager 扫描前覆盖能力表；不修改机型、设备名或应用数据。
+  gsm_features=/system_ext/etc/permissions/android.hardware.telephony.gsm.xml
+  if [ "$(getprop ro.product.device)" = elish ] && [ "$(getprop ro.radio.noril)" = true ] &&
+     [ -f "$gsm_features" ]; then
+    wifi_features=/dev/elish618_ov/elish618_wifi_only.xml
+    if cp /debug_ramdisk/elish618_wifi_only.xml "$wifi_features" &&
+       chmod 0644 "$wifi_features" && chcon u:object_r:system_file:s0 "$wifi_features" &&
+       mount -o bind "$wifi_features" "$gsm_features" 2>/dev/kmsg; then
+      logk "registered Wi-Fi-only feature set"
+    else
+      logk "failed to apply Wi-Fi-only feature set"
+    fi
+  fi
   # piano 的 Lyra 声明 multiArch，却只提供 arm64 的 JNI。elish 同时支持
   # 32/64 位，包管理器跳过该 APK，连带蓝牙扩展无法解析 MIUI 的 BLE 父类。
   # 在包扫描前直接注册原厂 APK 的共享库，保留类加载器按 ABI 查找 JNI 的路径。
@@ -91,43 +105,6 @@ if [ "$1" = "--post-fs" ]; then
         fi
       fi
       logk "patched and bind-mounted miui-wifi-service.jar (P2P GO null-mac fix)"
-    fi
-  fi
-fi
-
-# 一次性按授权标记，或检测到线刷 fastboot erase userdata 后全零未格式化的 userdata 分区时，
-#    直接在 early-fs（mount_all 之前）原位创建无加密 f2fs，避免 init 挂载失败触发 reboot,factory_reset 二次重启闪现小米 Logo
-if [ "$1" != "--post-fs" ]; then
-  UDEV=$(readlink -f /dev/block/by-name/userdata 2>/dev/null)
-  [ -z "$UDEV" ] && UDEV="/dev/block/sda34"
-  NEED_FMT=0
-  if [ -f /metadata/.elish618_wipe_userdata_once ]; then
-    rm -f /metadata/.elish618_wipe_userdata_once
-    NEED_FMT=1
-  elif [ -b "$UDEV" ] && [ -x /system/bin/make_f2fs ]; then
-    # 两处 superblock 都完整读取 64 字节后才检查全零，避免把读错或短读误判为已擦除。
-    if sb_dir=$(mktemp -d /dev/elish618_userdata.XXXXXX); then
-      if dd if="$UDEV" of="$sb_dir/primary" bs=1 skip=1024 count=64 2>/dev/null &&
-         dd if="$UDEV" of="$sb_dir/backup" bs=1 skip=5120 count=64 2>/dev/null &&
-         [ "$(wc -c < "$sb_dir/primary")" -eq 64 ] &&
-         [ "$(wc -c < "$sb_dir/backup")" -eq 64 ] &&
-         { tr -d '\000' < "$sb_dir/primary" && tr -d '\000' < "$sb_dir/backup"; } > "$sb_dir/nonzero" &&
-         [ ! -s "$sb_dir/nonzero" ]; then
-        NEED_FMT=1
-        logk "detected raw erased userdata ($UDEV superblocks all-zero); formatting in early-fs to prevent reboot loop"
-      fi
-      rm -rf "$sb_dir"
-    fi
-  fi
-  if [ "$NEED_FMT" -eq 1 ]; then
-    rm -rf /metadata/password_slots/* /metadata/apex/* /metadata/staged-install/* /metadata/watchdog/* 2>/dev/null || true
-    sync
-    logk "formatting $UDEV with clean unencrypted f2fs..."
-    if /system/bin/make_f2fs -f -t 0 -g android -O encrypt -O quota -O verity -w 4096 "$UDEV" >/dev/kmsg 2>&1; then
-      sync
-      logk "userdata format complete"
-    else
-      logk "ERROR: make_f2fs failed for $UDEV (exit code $?)"
     fi
   fi
 fi

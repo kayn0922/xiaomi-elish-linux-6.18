@@ -1,0 +1,42 @@
+Subject: [PATCH] ASoC: qcom: map both CS35L41 RX slots on elish
+
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -4,4 +4,5 @@
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+@@ -106,16 +107,26 @@
+ 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+-			unsigned int rx_slot = 0;
++			const char *prefix = codec_dai->component->name_prefix;
++			unsigned int rx_slot = prefix && prefix[1] == 'L';
+ 
+ 			snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 			snd_soc_component_set_sysclk(codec_dai->component,
+ 				0, 0, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
+-			if (codec_dai->component->name_prefix &&
+-			    codec_dai->component->name_prefix[1] == 'L')
+-				rx_slot = 1;
+-			snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1, &rx_slot);
++			if (of_machine_is_compatible("xiaomi,elish")) {
++				/* 原厂四通道 TDM 的左右高低音成对。这里是双声道 I2S，
++				 * RX1 取本侧，RX2 取另一侧，不能保留 RX2 默认槽 1。
++				 */
++				unsigned int right = prefix && prefix[1] == 'R';
++				unsigned int slots[] = { right, !right };
++				int ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL,
++								      ARRAY_SIZE(slots), slots);
++				if (ret)
++					return ret;
++			} else {
++				snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1, &rx_slot);
++			}
+ 		}
+ 		break;
+ 	}
+ 	case VA_CODEC_DMA_TX_0: {

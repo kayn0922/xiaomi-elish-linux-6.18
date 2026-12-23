@@ -17,6 +17,7 @@
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 
 #include "elish618_gralloc.h"
@@ -139,8 +140,22 @@ static bool desc_is_supported(const desc_info_t* d, elish618_layout_t* layout_ou
     if (d->usage & BUFFER_USAGE_PROTECTED) return false;
     elish618_layout_t tmp;
     elish618_layout_t* lo = layout_out ? layout_out : &tmp;
-    return elish618_calc_layout((uint32_t)d->width, (uint32_t)d->height,
-                                (uint32_t)d->layer_count, d->format, d->usage, lo) == 0;
+    if (elish618_calc_layout((uint32_t)d->width, (uint32_t)d->height,
+                             (uint32_t)d->layer_count, d->format, d->usage, lo) != 0) return false;
+
+    /* K81A 的 Turnip 25.0.3 只支持采样 NV12、YV12，不提供外部 YUV 渲染目标。
+     * 分配和 isSupported 必须一致，让调用者在选格式时回退，而非导入 EGL 后才失败。
+     * 不移除调用者的写入标志，也不改变相机或 CPU 使用的 NV21 色度顺序。 */
+    switch (lo->resolved_format) {
+    case HAL_PF_YCRCB_420_SP:
+        return !(d->usage & (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE));
+    case HAL_PF_YCBCR_420_888:
+    case HAL_PF_YV12:
+        return !(d->usage & AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER);
+    default:
+        return true;
+    }
 }
 
 static int alloc_dmabuf(uint64_t size) {

@@ -1,0 +1,32 @@
+Subject: [PATCH] elish: avoid waking Android for ath11k suspend-only MHI teardown
+
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -12,7 +12,9 @@
+ #include <linux/list.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ #include <linux/wait.h>
+ #include "internal.h"
+ #include "trace.h"
+@@ -1246,7 +1248,16 @@ static void __mhi_power_down(struct mhi_controller *mhi_cntrl, bool graceful,
+ 	write_unlock_irq(&mhi_cntrl->pm_lock);
+ 	mutex_unlock(&mhi_cntrl->pm_mutex);
+ 
+-	mhi_uevent_notify(mhi_cntrl, mhi_cntrl->ee);
++	/* elish 进入 s2idle 时 ath11k 暂停控制器但保留通道设备。
++	 * 此时用户态已冻结，广播本地 DISABLE 会触发 Android 的
++	 * NETLINK EPOLLWAKEUP，自行中止 late suspend。保留真正的
++	 * 错误、移除、关机和恢复通知，不改变 MHI 的状态迁移。
++	 */
++	if (destroy_device || cur_state != MHI_PM_SHUTDOWN_PROCESS ||
++	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    !of_machine_is_compatible("xiaomi,elish") ||
++	    strcmp(dev_driver_string(mhi_cntrl->cntrl_dev), "ath11k_pci"))
++		mhi_uevent_notify(mhi_cntrl, mhi_cntrl->ee);
+ 
+ 	if (destroy_device)
+ 		mhi_queue_state_transition(mhi_cntrl,

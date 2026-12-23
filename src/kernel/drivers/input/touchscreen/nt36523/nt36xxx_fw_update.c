@@ -704,12 +704,10 @@ int32_t nvt_update_firmware(const char *firmware_name)
 	ret = nvt_get_fw_info();
 	if (!ret)
 		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
-	if (!ret && ts->pen_support) {
-		u8 pen_cmd[] = { EVENT_MAP_HOST_CMD, 0x7b, 0 };
-
-		if (CTP_SPI_WRITE(ts->client, pen_cmd, sizeof(pen_cmd)))
-			dev_warn(&ts->client->dev, "pen mode command failed\n");
-	}
+	if (!ret)
+		nvt_apply_charger_mode();
+	if (!ret && ts->pen_support)
+		nvt_apply_pen_mode();
 
 download_fail:
 	kfree(fwbuf);

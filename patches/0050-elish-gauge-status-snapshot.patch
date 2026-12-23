@@ -1,0 +1,37 @@
+Subject: [PATCH] power: use current GL56K251 sample for full status
+
+轮询的 cache 尚未提交，di->cache.capacity 仍是上一轮。实时 STATUS
+查询仍读总线上的电流和标志，持锁避免两次读取之间发生缓存切换。
+
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1917,9 +1917,13 @@
+ 		if (bq27xxx_battery_is_full(di, flags))
+ 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
+-		else if (atomic_read(&bq27xxx_ext_online) > 0)
+-			val_status->intval = (di->cache.capacity >= 100 && curr == 0)
++		else if (atomic_read(&bq27xxx_ext_online) > 0) {
++			/* GL56K251 轮询尚未发布新缓存，不能用上一轮 SOC 判满。 */
++			int capacity = di->chip == BQ27Z561 && cache ?
++				cache->capacity : di->cache.capacity;
++
++			val_status->intval = (capacity >= 100 && curr == 0)
+ 					     ? POWER_SUPPLY_STATUS_FULL
+ 					     : POWER_SUPPLY_STATUS_CHARGING;
+-		else if (curr > 0)
++		} else if (curr > 0)
+ 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+ 		else if (curr < 0)
+@@ -2195,6 +2199,12 @@
+ 	/* 轮询可在解锁后改写缓存，不能把另一代的负错误码解释成硬件告警位。 */
+ 	flags = di->cache.flags;
++	/* 保留实时 AI 和 FLAGS 读取，避免并发轮询在本次查询中途替换 SOC。 */
++	if (di->chip == BQ27Z561 && psp == POWER_SUPPLY_PROP_STATUS && flags >= 0) {
++		ret = bq27xxx_battery_current_and_status(di, NULL, val, NULL);
++		mutex_unlock(&di->lock);
++		return ret;
++	}
+ 	mutex_unlock(&di->lock);
+ 
+ 	if (psp != POWER_SUPPLY_PROP_PRESENT && flags < 0)
+ 		return flags;

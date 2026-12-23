@@ -1,0 +1,27 @@
+Subject: [PATCH] usb: gadget: configfs: treat "none" as UDC unbind for Android init
+
+Android init.usb.configfs.rc 在切换模式与仅充电时向 UDC 写入 "none"。
+主线 configfs 仅将空串视作解绑，导致 "none" 被当作 UDC 名触发 EBUSY，
+留下旧绑定并阻断后续纯 MTP、ADB 及 OTG 切换。对 "none" 走正常解绑，
+若当前已未绑定则幂等成功，保留空串原有返回语义。
+
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -286,11 +286,17 @@
+ 	mutex_lock(&gi->lock);
+ 
+-	if (!strlen(name)) {
++	if (!strlen(name) || !strcmp(name, "none")) {
++		/* Android init 切换模式时常在 unlink 后再次写 "none"，已解绑即视为成功。 */
++		if (!strcmp(name, "none") && !gi->composite.gadget_driver.udc_name) {
++			kfree(name);
++			mutex_unlock(&gi->lock);
++			return len;
++		}
+ 		ret = unregister_gadget(gi);
+ 		if (ret)
+ 			goto err;
+ 		kfree(name);
+ 	} else {
+ 		if (gi->composite.gadget_driver.udc_name) {
+ 			ret = -EBUSY;

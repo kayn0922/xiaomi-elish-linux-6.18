@@ -1,0 +1,55 @@
+Subject: [PATCH] power: elish: notify pen attachment on both Hall inputs
+
+--- a/drivers/power/supply/elish_idtp9418_mon.c
++++ b/drivers/power/supply/elish_idtp9418_mon.c
+@@ -9,2 +9,3 @@
+ #include <linux/i2c.h>
++#include <linux/interrupt.h>
+ #include <linux/module.h>
+@@ -81,1 +82,21 @@
++/* 两种吸附方向各有一颗低有效霍尔。仅通知在位变化，不操作无线供电。 */
++static irqreturn_t p9418_hall_irq(int irq, void *data)
++{
++	struct elish_p9418_mon *pen = data;
++
++	power_supply_changed(pen->psy);
++	return IRQ_HANDLED;
++}
++
++static int p9418_watch_hall(struct elish_p9418_mon *pen, struct gpio_desc *hall)
++{
++	int irq = gpiod_to_irq(hall);
++
++	if (irq < 0)
++		return irq;
++	return devm_request_threaded_irq(&pen->client->dev, irq, NULL,
++			p9418_hall_irq, IRQF_ONESHOT | IRQF_TRIGGER_RISING |
++			IRQF_TRIGGER_FALLING, "elish-pen-dock", pen);
++}
++
+ static int elish_p9418_probe(struct i2c_client *client)
+@@ -84,2 +105,3 @@
+ 	struct elish_p9418_mon *p;
++	int ret;
+ 
+@@ -91,6 +113,6 @@
+-	p->hall3_gpio = devm_gpiod_get_optional(&client->dev, "hall-int3", GPIOD_IN);
++	p->hall3_gpio = devm_gpiod_get(&client->dev, "hall-int3", GPIOD_IN);
+ 	if (IS_ERR(p->hall3_gpio))
+-		p->hall3_gpio = NULL;
+-	p->hall4_gpio = devm_gpiod_get_optional(&client->dev, "hall-int4", GPIOD_IN);
++		return PTR_ERR(p->hall3_gpio);
++	p->hall4_gpio = devm_gpiod_get(&client->dev, "hall-int4", GPIOD_IN);
+ 	if (IS_ERR(p->hall4_gpio))
+-		p->hall4_gpio = NULL;
++		return PTR_ERR(p->hall4_gpio);
+@@ -116,2 +138,9 @@
+ 		return PTR_ERR(p->psy);
++
++	ret = p9418_watch_hall(p, p->hall3_gpio);
++	if (ret)
++		return ret;
++	ret = p9418_watch_hall(p, p->hall4_gpio);
++	if (ret)
++		return ret;
+ 

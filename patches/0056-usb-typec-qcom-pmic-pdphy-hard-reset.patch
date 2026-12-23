@@ -1,0 +1,264 @@
+Subject: [PATCH] usb: typec: qcom-pmic-typec: fix Hard Reset recovery, PDPHY reset, and wakeup
+
+PM8150B PDPHY 的 USB_PDPHY_TX_CONTROL_REG 中，SEND_SIGNAL=1 时 FRAME_TYPE=0
+才是 Hard Reset，FRAME_TYPE=1 为 Cable Reset；原实现误将 TCPC_TX_HARD_RESET
+置位为 TX_CONTROL_FRAME_TYPE(1)，导致对端适配器收不到 Hard Reset。
+同时 PMIC_PDPHY_SIG_TX_IRQ 仅打印 dev_err("isr: tx_sig") 而未回调
+tcpm_pd_transmit_complete(..., TCPC_TX_SUCCESS)，导致每次 Hard Reset
+固定 100ms TX 超时并最终触发 ERROR_RECOVERY -> PORT_RESET 物理断流。
+在 PM8150B 上，一次未获回复的 Soft_Reset + Hard Reset 会让 PDPHY 内部状态机
+卡死（后续 msg-rx=0），需要在 set_pd_rx 从关切到开时重新复位 PDPHY 并恢复
+数据/供电角色配置。
+另外，spmi-pmic-arb 带有 IRQCHIP_MASK_ON_SUSPEND，为 qcom_pmic_typec 增加
+system sleep suspend/resume，休眠时启用端口唤醒中断，唤醒时重新同步 CC 和 VBUS。
+此外，tcpm_psy_set_prop 失败时不应无条件发出 power_supply_changed uevent。
+
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+@@ -116,6 +116,8 @@
+ 	if (ret)
+ 		goto pdphy_stop;
+ 
++	device_init_wakeup(dev, true);
++
+ 	return 0;
+ 
+ pdphy_stop:
+@@ -134,6 +136,7 @@
+ {
+ 	struct pmic_typec *tcpm = platform_get_drvdata(pdev);
+ 
++	device_init_wakeup(&pdev->dev, false);
+ 	tcpm->pdphy_stop(tcpm);
+ 	tcpm->port_stop(tcpm);
+ 	tcpm_unregister_port(tcpm->tcpm_port);
+@@ -157,11 +160,39 @@
+ };
+ MODULE_DEVICE_TABLE(of, qcom_pmic_typec_table);
+ 
++static int qcom_pmic_typec_suspend(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev))
++		qcom_pmic_typec_port_set_wake(tcpm, true);
++
++	return 0;
++}
++
++static int qcom_pmic_typec_resume(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev))
++		qcom_pmic_typec_port_set_wake(tcpm, false);
++
++	/* 唤醒后由 TCPM 重读 CC 与 VBUS，避免休眠期间屏蔽边沿中断导致状态失步。 */
++	tcpm_cc_change(tcpm->tcpm_port);
++	tcpm_vbus_change(tcpm->tcpm_port);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_pmic_typec_pm_ops,
++				qcom_pmic_typec_suspend,
++				qcom_pmic_typec_resume);
++
+ static struct platform_driver qcom_pmic_typec_driver = {
+ 	.driver = {
+ 		.name = "qcom,pmic-typec",
+ 		.of_match_table = qcom_pmic_typec_table,
++		.pm = pm_sleep_ptr(&qcom_pmic_typec_pm_ops),
+ 	},
+ 	.probe = qcom_pmic_typec_probe,
+ 	.remove = qcom_pmic_typec_remove,
+ };
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -102,6 +102,8 @@
+ 	struct work_struct		receive_work;
+ 	struct regulator		*vdd_pdphy;
+ 	spinlock_t			lock;		/* Register atomicity */
++	bool				rx_enabled;
++	u8				msg_config_roles;
+ };
+ 
+ static void qcom_pmic_typec_pdphy_reset_on(struct pmic_typec_pdphy *pmic_typec_pdphy)
+@@ -200,8 +202,8 @@
+ 	else
+ 		val |= TX_CONTROL_RETRY_COUNT(3);
+ 
+-	if (type == TCPC_TX_CABLE_RESET || type == TCPC_TX_HARD_RESET)
+-		val |= TX_CONTROL_FRAME_TYPE(1);
++	if (type == TCPC_TX_CABLE_RESET)
++		val |= TX_CONTROL_FRAME_TYPE_CABLE_RESET;
+ 
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+ 			   pmic_typec_pdphy->base + USB_PDPHY_TX_CONTROL_REG, val);
+@@ -375,13 +377,14 @@
+ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
+ {
+ 	struct pmic_typec_pdphy_irq_data *irq_data = dev_id;
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = irq_data->pmic_typec_pdphy;
+-	struct device *dev = pmic_typec_pdphy->dev;
+ 
+ 	switch (irq_data->virq) {
+ 	case PMIC_PDPHY_SIG_TX_IRQ:
+-		dev_err(dev, "isr: tx_sig\n");
++		/* 硬件完成 Hard Reset/Cable Reset 信号发送后通知 TCPM 结束 TX 等待。 */
++		tcpm_pd_transmit_complete(pmic_typec_pdphy->tcpm_port,
++					  TCPC_TX_SUCCESS);
+ 		break;
+ 	case PMIC_PDPHY_SIG_RX_IRQ:
+ 		schedule_work(&pmic_typec_pdphy->reset_work);
+ 		break;
+@@ -406,18 +409,40 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static int pmic_typec_pdphy_reset(struct pmic_typec_pdphy *pmic_typec_pdphy);
++
+ static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	unsigned long flags;
+-	int ret;
++	bool need_reset;
++	int ret;
++
++	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++	need_reset = on && !pmic_typec_pdphy->rx_enabled;
++	pmic_typec_pdphy->rx_enabled = on;
++	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++
++	if (need_reset) {
++		/*
++		 * Hard Reset 或端口重新附着后，PM8150B PDPHY 内部状态机可能滞死；
++		 * 每次从关切到开均在锁外执行 400us 硬件复位，再恢复角色与 RX 令牌。
++		 */
++		ret = pmic_typec_pdphy_reset(pmic_typec_pdphy);
++		if (ret) {
++			spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++			pmic_typec_pdphy->rx_enabled = false;
++			spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++			return ret;
++		}
++	}
+ 
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+ 
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+ 			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, !on);
+ 
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+ 	dev_dbg(pmic_typec_pdphy->dev, "set_pd_rx: %s\n", str_on_off(on));
+@@ -431,16 +455,20 @@
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	struct device *dev = pmic_typec_pdphy->dev;
+ 	unsigned long flags;
++	u8 roles;
+ 	int ret;
+ 
++	roles = (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
++		(power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0);
++
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+ 
++	pmic_typec_pdphy->msg_config_roles = roles;
+ 	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
+ 				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+ 				 MSG_CONFIG_PORT_DATA_ROLE |
+ 				 MSG_CONFIG_PORT_POWER_ROLE,
+-				 (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
+-				 (power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0));
++				 roles);
+ 
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+@@ -455,11 +482,15 @@
+ {
+ 	struct device *dev = pmic_typec_pdphy->dev;
+ 	int ret;
++	u8 roles = READ_ONCE(pmic_typec_pdphy->msg_config_roles);
+ 
+-	/* PD 2.0, DR=TYPEC_DEVICE, PR=TYPEC_SINK */
++	/* PD 2.0，同时保留当前端口的数据与供电角色，避免 reset 覆盖 set_roles。 */
+ 	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
+ 				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+-				 MSG_CONFIG_SPEC_REV_MASK, PD_REV20);
++				 MSG_CONFIG_SPEC_REV_MASK |
++				 MSG_CONFIG_PORT_DATA_ROLE |
++				 MSG_CONFIG_PORT_POWER_ROLE,
++				 PD_REV20 | roles);
+ 	if (ret)
+ 		goto done;
+ 
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -670,7 +670,8 @@
+ 		goto done;
+ 
+ 	/* Set CC threshold to 1.6 Volts | tPDdebounce = 10-20ms */
+-	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC;
++	/* 按 CC 而非 VBUS 判定 Sink 脱离，避免 Hard Reset 期间 VBUS 落到 vSafe0V 误触发断连。 */
++	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC | EXIT_SNK_BASED_ON_CC;
+ 	ret = regmap_update_bits(pmic_typec_port->regmap,
+ 				 pmic_typec_port->base + TYPEC_EXIT_STATE_CFG_REG,
+ 				 mask, mask);
+@@ -696,6 +697,22 @@
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
+ }
+ 
++void qcom_pmic_typec_port_set_wake(struct pmic_typec *tcpm, bool on)
++{
++	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
++	int i;
++
++	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
++		switch (pmic_typec_port->irq_data[i].virq) {
++		case PMIC_TYPEC_VBUS_IRQ:
++		case PMIC_TYPEC_CC_STATE_IRQ:
++		case PMIC_TYPEC_ATTACH_DETACH_IRQ:
++			irq_set_irq_wake(pmic_typec_port->irq_data[i].irq, on);
++			break;
++		}
++	}
++}
++
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+ 			       const struct pmic_typec_port_resources *res,
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.h
+@@ -31,5 +31,6 @@
+ 			       const struct pmic_typec_port_resources *res,
+ 			       struct regmap *regmap,
+ 			       u32 base);
++void qcom_pmic_typec_port_set_wake(struct pmic_typec *tcpm, bool on);
+ 
+ #endif /* __QCOM_PMIC_TYPE_C_PORT_H__ */
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -6235,6 +6235,11 @@
+ 		/* Do nothing, CC change expected */
+ 		break;
+ 
++	case SNK_HARD_RESET_SINK_OFF:
++	case SNK_HARD_RESET_WAIT_VBUS:
++		/* Hard Reset 期间对端允许拉低 VBUS 到 vSafe0V，由 VBUS 恢复或超时决定状态。 */
++		break;
++
+ 	case PORT_RESET:
+ 	case PORT_RESET_WAIT_OFF:
+ 		/*
+@@ -7829,7 +7829,8 @@
+ 		ret = -EINVAL;
+ 		break;
+ 	}
+-	power_supply_changed(port->psy);
++	if (!ret)
++		power_supply_changed(port->psy);
+ 	return ret;
+ }
+ 

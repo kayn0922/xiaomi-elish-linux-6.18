@@ -1,0 +1,197 @@
+Subject: [PATCH] wifi: elish: honor Android COUNTRY ioctl and disable 802.11d hijack
+
+elish 原厂 wpa_supplicant 通过 SIOCDEVPRIVATE+1 下发 "COUNTRY XX"，
+同时原厂 WCNSS_qcom_cfg.ini 显式关闭 802.11d（g11dSupportEnabled=0）
+并赋予用户态国家码最高优先级（gCountryCodePriority=1）。
+主线内核缺失该 ioctl 导致 Android WifiCountryCode 设置全部失败，
+QCA6390 退回固件默认 802.11d 扫描，易被邻居路由器的 Country IE
+切区并禁用 5 GHz CH149-165；此外默认 US 交集会裁掉 CN/JP/EU 的
+2.4 GHz CH12/13。本补丁仅对 xiaomi,elish：
+1. 响应 SIOCDEVPRIVATE+1 的 "COUNTRY XX" 并转发给 cfg80211 用户态频规接口；
+2. 关闭 ath11k 自主 802.11d 扫描，避免邻居路由器劫持 5 GHz 频段；
+3. 用户态切区时跳过与初始默认 US 的交集，保留目标国家固件完整合法频段。
+
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -7523,6 +7523,8 @@
+  * Return: 0 on success. -ENOMEM.
+  */
+ int regulatory_hint(struct wiphy *wiphy, const char *alpha2);
++int regulatory_hint_user(const char *alpha2,
++			 enum nl80211_user_reg_hint_type user_reg_hint_type);
+ 
+ /**
+  * regulatory_set_wiphy_regd - set regdom info for self managed drivers
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -3256,6 +3256,7 @@
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(regulatory_hint_user);
+ 
+ void regulatory_hint_indoor(bool is_indoor, u32 portid)
+ {
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -15,8 +15,13 @@
+ #include <linux/if_arp.h>
+ #include <linux/netdevice.h>
+ #include <linux/rtnetlink.h>
++#include <linux/compat.h>
++#include <linux/ctype.h>
+ #include <linux/kcov.h>
++#include <linux/of.h>
++#include <linux/sockios.h>
++#include <linux/uaccess.h>
+ #include <net/mac80211.h>
+ #include <net/ieee80211_radiotap.h>
+ #include "ieee80211_i.h"
+ #include "sta_info.h"
+@@ -893,13 +898,87 @@
+ 	return drv_net_setup_tc(local, sdata, dev, type, type_data);
+ }
+ 
++struct ieee80211_android_priv_cmd {
++	char __user *buf;
++	int used_len;
++	int total_len;
++};
++
++/*
++ * 原厂 wpa_supplicant HIDL setCountryCode 通过 SIOCDEVPRIVATE+1 下发 "COUNTRY XX"。
++ * 仅在 elish 上转发给 cfg80211 用户态频规入口，其余私有命令继续返回 EOPNOTSUPP。
++ */
++static int ieee80211_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
++				    void __user *data, int cmd)
++{
++	struct ieee80211_android_priv_cmd priv_cmd;
++	char cmd_buf[32];
++	char alpha2[3];
++	const char *cursor;
++	size_t copy_len;
++	int ret;
++
++	if (cmd != SIOCDEVPRIVATE + 1 || in_compat_syscall() ||
++	    !of_machine_is_compatible("xiaomi,elish"))
++		return -EOPNOTSUPP;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
++	if (!data || copy_from_user(&priv_cmd, data, sizeof(priv_cmd)))
++		return -EFAULT;
++
++	if (!priv_cmd.buf || priv_cmd.total_len <= 0 ||
++	    priv_cmd.total_len > 4096 || priv_cmd.used_len < 0 ||
++	    priv_cmd.used_len > priv_cmd.total_len)
++		return -EINVAL;
++
++	copy_len = min_t(size_t, priv_cmd.total_len, sizeof(cmd_buf) - 1);
++	if (copy_from_user(cmd_buf, priv_cmd.buf, copy_len))
++		return -EFAULT;
++	cmd_buf[copy_len] = '\0';
++
++	if (strncasecmp(cmd_buf, "COUNTRY ", 8) != 0)
++		return -EOPNOTSUPP;
++
++	cursor = cmd_buf + 8;
++	while (*cursor == ' ')
++		cursor++;
++
++	if (!((cursor[0] == '0' && cursor[1] == '0') ||
++	      (isalpha((unsigned char)cursor[0]) &&
++	       isalpha((unsigned char)cursor[1]))))
++		return -EINVAL;
++
++	if (cursor[2] != '\0' && cursor[2] != ' ' &&
++	    cursor[2] != '\r' && cursor[2] != '\n')
++		return -EINVAL;
++
++	alpha2[0] = toupper((unsigned char)cursor[0]);
++	alpha2[1] = toupper((unsigned char)cursor[1]);
++	alpha2[2] = '\0';
++
++	ret = regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER);
++	if (ret)
++		return ret;
++
++	if (put_user('\0', priv_cmd.buf))
++		return -EFAULT;
++	priv_cmd.used_len = 0;
++	if (copy_to_user(data, &priv_cmd, sizeof(priv_cmd)))
++		return -EFAULT;
++
++	return 0;
++}
++
+ static const struct net_device_ops ieee80211_dataif_ops = {
+ 	.ndo_open		= ieee80211_open,
+ 	.ndo_stop		= ieee80211_stop,
+ 	.ndo_uninit		= ieee80211_uninit,
+ 	.ndo_start_xmit		= ieee80211_subif_start_xmit,
+ 	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
+ 	.ndo_set_mac_address 	= ieee80211_change_mac,
+ 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
++	.ndo_siocdevprivate	= ieee80211_siocdevprivate,
+ };
+ 
+@@ -1007,6 +1086,7 @@
+ 	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
+ 	.ndo_set_mac_address	= ieee80211_change_mac,
+ 	.ndo_fill_forward_path	= ieee80211_netdev_fill_forward_path,
+ 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
++	.ndo_siocdevprivate	= ieee80211_siocdevprivate,
+ };
+ 
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -10,6 +10,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/inetdevice.h>
+ #include <net/if_inet6.h>
++#include <linux/of.h>
+ #include <net/ipv6.h>
+ 
+ #include "mac.h"
+@@ -6616,7 +6617,9 @@
+ 	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "vdev id for 11d scan %d\n",
+ 		   ar->vdev_id_11d_scan);
+ 
+-	if (ar->regdom_set_by_user)
++	/* 与原厂 WCNSS_qcom_cfg.ini (g11dSupportEnabled=0) 保持一致，避免邻居路由劫持 5G 频段。 */
++	if (ar->regdom_set_by_user ||
++	    of_machine_is_compatible("xiaomi,elish"))
+ 		goto fin;
+ 
+ 	if (ar->vdev_id_11d_scan != ATH11K_11D_INVALID_VDEV_ID)
+@@ -6940,7 +6943,8 @@
+ 			goto err_peer_del;
+ 		}
+ 
+-		if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {
++		if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
++		    !of_machine_is_compatible("xiaomi,elish")) {
+ 			reinit_completion(&ar->completed_11d_scan);
+ 			ar->state_11d = ATH11K_11D_PREPARING;
+ 		}
+--- a/drivers/net/wireless/ath/ath11k/reg.c
++++ b/drivers/net/wireless/ath/ath11k/reg.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/rtnetlink.h>
++#include <linux/of.h>
+ 
+ #include "core.h"
+ #include "debug.h"
+@@ -936,7 +937,9 @@
+ 	 * requested, i.e a default regd was already set during initialization
+ 	 * and the regd coming from this event has a valid country info.
+ 	 */
++	/* elish 固件初始上报默认 US，原厂 gCountryCodePriority=1 以目标国家完整规则为准。 */
+ 	if (ab->default_regd[pdev_idx] &&
++	    !of_machine_is_compatible("xiaomi,elish") &&
+ 	    !ath11k_reg_is_world_alpha((char *)
+ 		ab->default_regd[pdev_idx]->alpha2) &&
+ 	    !ath11k_reg_is_world_alpha((char *)reg_info->alpha2))

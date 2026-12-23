@@ -13,6 +13,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +100,54 @@ struct DrmFb {
     int      dmabuf_fd = -1;
 };
 
+// 单个 DRM 硬件平面的属性句柄，供多平面原子叠加与验证使用。
+struct DrmPlaneInfo {
+    uint32_t plane_id = 0;
+    uint64_t type = 0;
+    uint32_t prop_fb_id = 0;
+    uint32_t prop_in_fence = 0;
+    uint32_t prop_crtc_id = 0;
+    uint32_t prop_src_x = 0;
+    uint32_t prop_src_y = 0;
+    uint32_t prop_src_w = 0;
+    uint32_t prop_src_h = 0;
+    uint32_t prop_crtc_x = 0;
+    uint32_t prop_crtc_y = 0;
+    uint32_t prop_crtc_w = 0;
+    uint32_t prop_crtc_h = 0;
+    uint32_t prop_zpos = 0;
+    uint32_t prop_alpha = 0;
+    uint32_t prop_blend_mode = 0;
+    uint32_t prop_rotation = 0;
+    bool     has_alpha = false;
+    bool     has_blend_mode = false;
+    bool     has_zpos = false;
+    bool     has_rotation = false;
+    bool     has_yuv_scaler = false;
+    uint64_t blend_none = 2;
+    uint64_t blend_premulti = 0;
+    uint64_t blend_coverage = 1;
+};
+
+// 经 Composer3 验证通过、准备提交给 DPU 的单个硬件平面图层。
+struct DrmPlaneLayer {
+    uint32_t fb_id = 0;
+    int      in_fence = -1; // 借用描述符，不转移所有权
+    uint32_t src_x = 0;     // 16.16 定点数
+    uint32_t src_y = 0;
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    int32_t  crtc_x = 0;
+    int32_t  crtc_y = 0;
+    uint32_t crtc_w = 0;
+    uint32_t crtc_h = 0;
+    uint32_t zpos = 0;
+    uint16_t alpha = 0xffff;
+    uint32_t blend_mode = 2; // 0=premulti, 1=coverage, 2=none
+    uint64_t rotation = 1;   // DRM_MODE_ROTATE_0
+    bool     needs_vig = false;
+};
+
 class DrmDisplay {
 public:
     int fd = -1;
@@ -125,6 +174,9 @@ public:
     uint32_t prop_plane_crtc_w = 0;
     uint32_t prop_plane_crtc_h = 0;
 
+    // 所有支持当前 CRTC 的 DRM 硬件平面，planes[0] 始终为 primary 平面。
+    std::vector<DrmPlaneInfo> planes;
+
     int32_t width = 1600;
     int32_t height = 2560;
     int32_t vsync_period_ns = 8333333;
@@ -141,17 +193,29 @@ public:
 
     std::vector<DrmFb> slots;
     std::vector<DrmFb> retired_fbs;
+    std::vector<uint32_t> active_fb_ids;
     uint32_t active_fb_id = 0;
     int prev_out_fence = -1;
     uint64_t frame_count = 0;
+    uint64_t device_frame_count = 0;
+    uint64_t mixed_frame_count = 0;
+    uint64_t client_frame_count = 0;
+    uint64_t ebusy_count = 0;
 
     uint32_t find_prop(uint32_t obj_id, uint32_t obj_type, const char* name);
+    uint32_t find_prop_enum(uint32_t obj_id, uint32_t obj_type, const char* name,
+                            const char* enum_name, uint64_t* out_val);
     bool init();
     void present_boot_splash_unlocked();
     void destroy_fb_unlocked(DrmFb& fb);
     void flush_retired_unlocked();
 
+    bool create_fb_unlocked(const acomm::NativeHandle& nh, bool force_opaque, DrmFb* out_fb);
+    bool is_fb_active_unlocked(uint32_t fb_id) const;
+    void retire_or_destroy_fb_unlocked(DrmFb& fb);
     bool import_slot_unlocked(int32_t slot, const acomm::NativeHandle& nh);
+    bool test_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers);
+    int present_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers, bool is_mixed = false);
     int present_slot_unlocked(int32_t slot, int acquire_fence);
     bool set_power(bool on);
     void apply_brightness_unlocked();

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Xiaomi Pad 5 Pro (elish) Pogo keyboard MCU (Nanosic WN8031F, USB 3206:3ffc).
+ *
+ * The MCU is wired to the second USB controller, which must run as a USB 2.0
+ * host. GPIO127 is the shared 3.3 V / switched 1.8 V rail enable (driven by
+ * the Pogo keyboard driver), and GPIO155 (AP_SOC_SLEEP_N) must be claimed as
+ * a pulled-up GPIO rather than staying in its default EGPIO mode.
+ */
+
+&tlmm {
+	keyboard_mcu_default: keyboard-mcu-default-state {
+		pins = "gpio155";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+
+&usb_2 {
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb_2_dwc3 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	dr_mode = "host";
+	maximum-speed = "high-speed";
+	phys = <&usb_2_hsphy>;
+	phy-names = "usb2-phy";
+	pinctrl-0 = <&keyboard_mcu_default>;
+	pinctrl-names = "default";
+};
+
+&usb_2_hsphy {
+	vdda-pll-supply = <&vreg_l5a_0p88>;
+	vdda18-supply = <&vreg_l12a_1p8>;
+	vdda33-supply = <&vreg_l2a_3p1>;
+	status = "okay";
+};

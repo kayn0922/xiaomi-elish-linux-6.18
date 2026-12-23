@@ -105,17 +105,34 @@ def build_overlay_cpio(
     """将 scripts/ramdisk 脚本、HAL 组件、内核模块与 VINTF 覆盖打包为独立 cpio 段。"""
     chunks = []
     ino = 900001
-    for d in ("overlay.d", "overlay.d/sbin"):
+    for d in (
+        "overlay.d",
+        "overlay.d/sbin",
+        "overlay.d/system",
+        "overlay.d/system/etc",
+        "overlay.d/system/etc/init",
+        "overlay.d/system/etc/init/hw",
+    ):
         chunks.append(cpio_entry(d, 0o040755, b"", ino))
         ino += 1
 
     chunks.append(cpio_entry("overlay.d/init.elish618.rc", 0o100644, build_init_rc_bytes(no_root=no_root), ino))
+    ino += 1
+    chunks.append(
+        cpio_entry(
+            "overlay.d/system/etc/init/hw/init.usb.configfs.rc",
+            0o100644,
+            read_ramdisk_bytes("init.usb.configfs.rc"),
+            ino,
+        )
+    )
     ino += 1
 
     ramdisk_scripts = [
         "elish618_early.sh",
         "elish618_common.sh",
         "elish618_otg.sh",
+        "elish618_office_index.sh",
         "elish618_bt_audio.sh",
         "elish618_props.sh",
         "elish618_postfsdata.sh",

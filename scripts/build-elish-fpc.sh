@@ -9,7 +9,7 @@ if [[ ${ELISH_MIFACE:-0} == 1 ]]; then
     result=build/miface
     mkdir -p "$result"
 else
-    result=build/qtee
+    result=${ELISH_QTEE_DIR:-build/qtee}
     mkdir -p "$result"
     "$toolchain/aarch64-linux-android30-clang" -Wall -Wextra -Werror -O2 -fPIC -shared \
         -Wl,-soname,libion.so src/qtee/qseecom/ion_dma_heap.c -o "$result/libion.so"

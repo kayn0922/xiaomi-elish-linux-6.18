@@ -1,0 +1,29 @@
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -2140,6 +2140,26 @@
+ 	     (di->cache.flags < 0 || di->cache.capacity < 0)) ||
+ 	    time_is_before_jiffies(di->last_update + 5 * HZ))
+ 		bq27xxx_battery_update_unlocked(di);
++	/* HyperOS 对 CRITICAL 立即请求关机。不能用五秒前的 FD 代替当前状态。
++	 * 仅在电量计确认 FD 解除时更新判断；读失败仍保留低电保护。 */
++	if (di->chip == BQ27Z561 && psp == POWER_SUPPLY_PROP_CAPACITY_LEVEL) {
++		if (di->cache.flags < 0) {
++			ret = di->cache.flags;
++		} else {
++			ret = bq27xxx_battery_capacity_level(di, val);
++			if (val->intval == POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL &&
++			    di->cache.capacity > 0 && di->cache.capacity <= 100) {
++				int flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, false);
++
++				if (flags >= 0 && !(flags & BQ27Z561_FLAG_FDC)) {
++					dev_info_ratelimited(di->dev, "FD cleared on reread\n");
++					val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++				}
++			}
++		}
++		mutex_unlock(&di->lock);
++		return ret;
++	}
+ 	mutex_unlock(&di->lock);
+ 
+ 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)

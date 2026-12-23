@@ -1,6 +1,8 @@
 # K81A 原厂认证链。先注册内核接口，厂商库仅在对应进程内使用 DMA heap。
 on early-fs
-    insmod /debug_ramdisk/elish_fpc.ko
+    # 仅原厂认证链声明兼容档案。更换凭据提供方、加密或分区布局时必须更新档案。
+    setprop ro.elish618.data_profile k81a-qti-f2fs-a1
+    setprop ro.elish618.generation 4
     insmod /debug_ramdisk/elish_qseecom.ko
     # 只提供 libion。把整个 ramdisk 加到搜索路径会覆盖 VNDK 30 的 libcutils。
     mkdir /dev/elish618_ov/fpc 0755 root root
@@ -11,12 +13,26 @@ on early-fs
     start elish_keymaster
     start elish_gatekeeper
 
+# 厂商缓存只供原厂 HAL 参考，不能在内核层屏蔽另一厂接口。注册节点不会给模组上电。
+on early-boot
+    insmod /debug_ramdisk/elish_fpc.ko vendor=none
+
+# 原厂 on init / on boot 的一次性 chown 可能早于异步 probe。不要抢跑 HAL，
+# 否则它会把 EACCES 当成模组缺失并将上一次识别结果重置成 none。
+service elish_fp_setup /system/bin/sh /debug_ramdisk/elish618_fingerprint.sh
+    class late_start
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    oneshot
+
 service vendor.fps_hal /vendor/bin/hw/android.hardware.biometrics.fingerprint@2.1-service
     override
     class late_start
     user system
     group system input uhid
     setenv LD_LIBRARY_PATH /dev/elish618_ov/fpc
+    disabled
     oneshot
 
 # 原机查找设备通过此服务查询状态。移除软件 Gatekeeper 后需同步恢复厂商服务。
@@ -27,6 +43,8 @@ service vendor.mtdservice-1-3 /vendor/bin/mtd@1.3
     group system drmrpc
     setenv LD_LIBRARY_PATH /dev/elish618_ov/fpc
 
+# 以下三项与 vendor 原厂配置一样常驻。disabled 仅约束首次启动顺序，
+# 不用 oneshot，否则意外退出后原凭据服务会一直不可用。
 service elish_gatekeeper /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti
     class early_hal
     interface android.hardware.gatekeeper@1.0::IGatekeeper default
@@ -34,7 +52,6 @@ service elish_gatekeeper /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-
     group system
     setenv LD_LIBRARY_PATH /dev/elish618_ov/fpc
     disabled
-    oneshot
 
 service vendor.qseecomd /vendor/bin/qseecomd
     override
@@ -43,7 +60,6 @@ service vendor.qseecomd /vendor/bin/qseecomd
     group root
     setenv LD_LIBRARY_PATH /dev/elish618_ov/fpc
     disabled
-    oneshot
 
 service elish_keymaster /vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
     class early_hal
@@ -52,4 +68,3 @@ service elish_keymaster /vendor/bin/hw/android.hardware.keymaster@4.0-service-qt
     group system drmrpc
     setenv LD_LIBRARY_PATH /dev/elish618_ov/fpc
     disabled
-    oneshot

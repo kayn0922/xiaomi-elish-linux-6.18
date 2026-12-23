@@ -1,0 +1,69 @@
+Subject: [PATCH] mm: prepare bounded elish zram swap tables before reclaim
+
+RC53 首次解锁后的直接回收进入 folio_alloc_swap，在分配交换表时连
+order-0 页也拿不到。仅为 elish 的 zram0 预备至多 12 MiB 表页。
+不变更交换条目、回收阈值或 OOM 策略；swapoff 仍由 free_cluster_info 释放。
+
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -216,6 +216,7 @@
+ 	SWP_PAGE_DISCARD = (1 << 10),	/* freed swap page-cluster discards */
+ 	SWP_STABLE_WRITES = (1 << 11),	/* no overwrite PG_writeback pages */
+ 	SWP_SYNCHRONOUS_IO = (1 << 12),	/* synchronous IO is efficient */
++	SWP_KEEP_TABLES = (1 << 13),	/* 表页随交换设备一起释放 */
+ 					/* add others here before... */
+ };
+ 
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/blkdev.h>
++#include <linux/of.h>
+ #include <linux/mm.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/task.h>
+ #include <linux/hugetlb.h>
+@@ -580,7 +581,8 @@
+ static void __free_cluster(struct swap_info_struct *si, struct swap_cluster_info *ci)
+ {
+-	swap_cluster_free_table(ci);
++	if (!(si->flags & SWP_KEEP_TABLES))
++		swap_cluster_free_table(ci);
+ 	move_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);
+ 	ci->order = 0;
+ }
+ 
+@@ -3423,6 +3425,32 @@
+ 			goto err;
+ 	}
+ 
++	/* 此时设备尚未发布，跳过已有表的保留簇。只在所有表都就绪时保留它们，
++	 * 避免内存紧张时为了换出一页又进入同步页分配。 */
++	if (SWP_TABLE_USE_PAGE && nr_clusters <= (12UL << 20) / PAGE_SIZE &&
++	    si->bdev && !strcmp(si->bdev->bd_disk->disk_name, "zram0") &&
++	    of_machine_is_compatible("xiaomi,elish")) {
++		struct swap_cluster_info *ci;
++		struct swap_table *table;
++
++		for (i = 0; i < nr_clusters; i++) {
++			ci = &cluster_info[i];
++			if (ci->count)
++				continue;
++			table = swap_table_alloc(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
++			if (!table)
++				break;
++			rcu_assign_pointer(ci->table, table);
++		}
++		if (i == nr_clusters) {
++			si->flags |= SWP_KEEP_TABLES;
++			pr_info("elish: zram0 prepared %lu swap tables\n", nr_clusters);
++		} else {
++			/* 已分配的空表可正常使用，簇首次释放时按原逻辑回收。 */
++			pr_warn("elish: zram0 partial tables, using dynamic allocation\n");
++		}
++	}
++
+ 	INIT_LIST_HEAD(&si->free_clusters);
+ 	INIT_LIST_HEAD(&si->full_clusters);
+ 	INIT_LIST_HEAD(&si->discard_clusters);

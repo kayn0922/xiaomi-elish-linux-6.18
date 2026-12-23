@@ -17,6 +17,9 @@ on early-init
     exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_early.sh
 
 on early-fs
+    # 主线只有 FunctionFS。让原厂 init.qcom.usb.rc 在 boot 阶段挂载 MTP/PTP 端点，
+    # 是否开放文件传输仍由系统解锁状态和用户选择决定。
+    setprop vendor.usb.use_ffs_mtp 1
     # USB 大容量存储驱动按毫秒解析带 ms 的参数。UAS 不经过这条扫描路径。
     write /sys/module/usb_storage/parameters/delay_use 200ms
     # 在原厂服务启动前注册 QTEE。密钥和锁屏仍走已有服务，不迁移凭据。
@@ -58,6 +61,10 @@ on property:bpf.progs_loaded=1
 on post-fs-data
     exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_postfsdata.sh
 
+# 在 post-fs-data 完成 APEX 挂载且 zygote 分叉 mount namespace 之前，屏蔽无软件编码器的 LHDC 空桩。
+on load-bpf-programs
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_bt_audio.sh --disable-offload-stubs
+
 on load_persist_props_action
     exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_props.sh
 
@@ -79,6 +86,8 @@ on shutdown
     write /config/usb_gadget/g1/UDC ""
 
 on property:sys.boot_completed=1
+    chown system system /sys/bus/spi/devices/spi4.0/power/wakeup
+    chmod 0664 /sys/bus/spi/devices/spi4.0/power/wakeup
     start elish618_touch_settings
 
 # 设备控制器切换到 xHCI 后，adbd 会重新打开 FunctionFS。只在此事件
@@ -97,6 +106,19 @@ service elish618_otg /system/bin/sh /debug_ramdisk/elish618_otg.sh
 # 避免启动 Weston 前等待外部 DNS，导致 PC 客户端不断重启服务。
 on property:vendor.mslgrootfs.isready=1
     mount none /system/etc/hosts /data/vendor/rootfs/etc/hosts bind
+
+on property:init.svc.mslgrootfs=running && property:sys.user.0.ce_available=true
+    start elish618_office_index
+
+on property:init.svc.mslgrootfs=stopped
+    stop elish618_office_index
+
+service elish618_office_index /system/bin/sh /debug_ramdisk/elish618_office_index.sh
+    user shell
+    group shell sdcard_rw
+    seclabel u:r:shell:s0
+    disabled
+    oneshot
 
 service vendor.camera-provider-2-4 /system/bin/sh /debug_ramdisk/elish618_cam.sh
     override
@@ -121,6 +143,14 @@ service elish618_gatekeeper /debug_ramdisk/elish618_gatekeeper
     seclabel u:r:magisk:s0
     onrestart restart gatekeeperd
 
+# 旧 QTI HIDL 仍供厂商进程访问；Android 17 优先使用主线温区的 AIDL 接口。
+service elish618_thermal /debug_ramdisk/elish618_thermal
+    class hal
+    interface aidl android.hardware.thermal.IThermal/default
+    user system
+    group system
+    seclabel u:r:magisk:s0
+
 service elish618_allocator /debug_ramdisk/elish618_allocator
     class hal animation
     user root
@@ -134,6 +164,7 @@ service elish618_composer3 /debug_ramdisk/elish618_composer3
     group root graphics
     seclabel u:r:magisk:s0
     onrestart restart surfaceflinger
+    writepid /dev/cpuctl/display/cgroup.procs
 
 service elish618_bluetooth /debug_ramdisk/elish618_bluetooth
     class hal
@@ -154,9 +185,10 @@ service elish618_watchdog /system/bin/sh /debug_ramdisk/elish618_watchdog.sh
     seclabel u:r:magisk:s0
     oneshot
 
-service elish618_touch_settings /system/bin/app_process /system/bin --nice-name=elish618_touch_settings ElishTouchSettings
-    user root
-    group root
+# 降权为 system 并经 sh 中转启动 app_process64，彻底避开 ZygiskNext 对 init 直启 app_process 的注入与开机崩溃。
+service elish618_touch_settings /system/bin/sh -c "exec /system/bin/app_process64 /system/bin --nice-name=elish618_touch_settings ElishTouchSettings"
+    user system
+    group system
     setenv CLASSPATH /dev/elish618_ov/elish618_touch_settings.jar
     seclabel u:r:magisk:s0
     disabled

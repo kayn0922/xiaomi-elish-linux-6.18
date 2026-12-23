@@ -1,0 +1,12 @@
+<permissions>
+    <!-- K81A 没有基带。保留 Telecom 网络通话框架，不向应用宣称 SIM、短信或 IMS。 -->
+    <feature name="android.software.telecom" />
+    <unavailable-feature name="android.hardware.telephony" />
+    <unavailable-feature name="android.hardware.telephony.gsm" />
+    <unavailable-feature name="android.hardware.telephony.radio.access" />
+    <unavailable-feature name="android.hardware.telephony.subscription" />
+    <unavailable-feature name="android.hardware.telephony.calling" />
+    <unavailable-feature name="android.hardware.telephony.data" />
+    <unavailable-feature name="android.hardware.telephony.messaging" />
+    <unavailable-feature name="android.hardware.telephony.ims" />
+</permissions>
